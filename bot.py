@@ -9,7 +9,9 @@ when the district has no donor of that group. Token from BOT_TOKEN
 env only — never hard-code it.
 """
 import asyncio
+import json
 import os
+import time
 import sqlite3
 import urllib.parse
 import urllib.request
@@ -141,10 +143,15 @@ def init_db():
                        "full_name": "TEXT", "gmail": "TEXT",
                        "whatsapp": "TEXT", "telegram_contact": "TEXT",
                        "address": "TEXT", "availability": "TEXT",
-                       "facebook": "TEXT", "upazila": "TEXT", "union_name": "TEXT"}),
+                       "facebook": "TEXT", "upazila": "TEXT", "union_name": "TEXT",
+                       "source": "TEXT DEFAULT 'telegram'",
+                       "consent": "INTEGER DEFAULT 0"}),
             ("requests", {"emergency": "INTEGER DEFAULT 0",
                           "scope": "TEXT DEFAULT 'district'",
-                          "division": "TEXT"}),
+                          "division": "TEXT", "source": "TEXT DEFAULT 'telegram'",
+                          "contact_name": "TEXT", "contact_phone": "TEXT",
+                          "contact_whatsapp": "TEXT",
+                          "contact_telegram": "TEXT"}),
         ):
             have = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
             for col, typ in cols.items():
@@ -1411,6 +1418,333 @@ def _command(data):
     return handler
 
 
+# ---------- Sync API (website <-> Telegram bot, same DB) ----------
+# GET  /api/donors?district=&division=&blood_group=&limit=
+# GET  /api/requests?district=&division=&blood_group=&limit=
+# POST /api/donors    {consent:true, full_name, district, blood_group,
+#                      address, phone/whatsapp/telegram_contact/gmail/
+#                      facebook, upazila, union_name, availability,
+#                      last_donation}
+# POST /api/requests  {district, blood_group, details, emergency, scope,
+#                      contact_name, contact_phone, ...}
+# Only donor-consented public fields are exposed; no tokens/IDs of
+# Telegram accounts beyond the public username a donor already shows
+# in the bot donor list.
+
+def _public_donor(d):
+    tg = _col(d, "telegram_contact")
+    if not tg and d["username"]:
+        tg = "@" + d["username"]
+    ready, note = eligibility(_col(d, "last_donation"))
+    return {
+        "name": _col(d, "full_name") or d["name"],
+        "blood_group": d["blood_group"], "district": d["district"],
+        "division": division_of(d["district"]),
+        "upazila": _col(d, "upazila"), "union": _col(d, "union_name"),
+        "phone": d["phone"], "whatsapp": _col(d, "whatsapp"),
+        "whatsapp_link": _wa_link(_col(d, "whatsapp") or d["phone"]),
+        "telegram": tg, "gmail": _col(d, "gmail"),
+        "facebook": _col(d, "facebook"), "address": _col(d, "address"),
+        "availability": _col(d, "availability"),
+        "last_donation": _col(d, "last_donation"),
+        "eligible": ready, "eligibility_note": note,
+        "source": _col(d, "source") or "telegram",
+    }
+
+
+def api_list_donors(params):
+    q = "SELECT * FROM users WHERE is_donor=1 AND district IS NOT NULL"
+    args = []
+    if params.get("district") in DISTRICTS:
+        q += " AND district=?"; args.append(params["district"])
+    elif params.get("division") in DIVISIONS:
+        marks = ",".join("?" * len(DIVISIONS[params["division"]]))
+        q += f" AND district IN ({marks})"
+        args += DIVISIONS[params["division"]]
+    if params.get("blood_group") in BLOOD_GROUPS:
+        q += " AND blood_group=?"; args.append(params["blood_group"])
+    limit = min(max(int(params.get("limit") or 200), 1), 500) \
+        if str(params.get("limit") or "").isdigit() else 200
+    with db() as c:
+        rows = c.execute(q + " ORDER BY district, full_name LIMIT ?",
+                         (*args, limit)).fetchall()
+    return {"ok": True, "count": len(rows),
+            "donors": [_public_donor(r) for r in rows]}
+
+
+def api_list_requests(params):
+    cutoff = (datetime.now(timezone.utc)
+              - timedelta(hours=REQUEST_EXPIRY_HOURS)).isoformat()
+    q = "SELECT * FROM requests WHERE created>=?"
+    args = [cutoff]
+    if params.get("district") in DISTRICTS:
+        q += " AND district=?"; args.append(params["district"])
+    elif params.get("division") in DIVISIONS:
+        q += " AND division=?"; args.append(params["division"])
+    if params.get("blood_group") in BLOOD_GROUPS:
+        q += " AND blood_group=?"; args.append(params["blood_group"])
+    limit = min(max(int(params.get("limit") or 100), 1), 500) \
+        if str(params.get("limit") or "").isdigit() else 100
+    with db() as c:
+        rows = c.execute(q + " ORDER BY emergency DESC, created DESC "
+                         "LIMIT ?", (*args, limit)).fetchall()
+    return {"ok": True, "count": len(rows), "requests": [{
+        "id": r["id"], "district": r["district"],
+        "division": _col(r, "division") or division_of(r["district"]),
+        "blood_group": r["blood_group"], "details": r["details"],
+        "emergency": bool(_col(r, "emergency")),
+        "scope": _col(r, "scope") or "division",
+        "created": r["created"], "source": _col(r, "source") or "telegram",
+        "contact_name": _col(r, "contact_name"),
+        "contact_phone": _col(r, "contact_phone"),
+        "contact_whatsapp": _col(r, "contact_whatsapp"),
+        "contact_telegram": _col(r, "contact_telegram"),
+    } for r in rows]}
+
+
+def _clean(v, n=300):
+    return str(v).strip()[:n] if v is not None else ""
+
+
+def api_create_donor(data):
+    if not isinstance(data, dict):
+        return 400, {"ok": False, "error": "JSON object required"}
+    if data.get("consent") is not True:
+        return 400, {"ok": False, "error":
+                     "consent=true required: donor must agree that the "
+                     "given contact details are shown publicly"}
+    name = _clean(data.get("full_name") or data.get("name"), 100)
+    district = _clean(data.get("district"), 50)
+    group = _clean(data.get("blood_group"), 5).upper()
+    if len(name) < 2:
+        return 400, {"ok": False, "error": "full_name required"}
+    if district not in DISTRICTS:
+        return 400, {"ok": False, "error": "valid district required"}
+    if group not in BLOOD_GROUPS:
+        return 400, {"ok": False, "error": "valid blood_group required"}
+    fields = {}
+    for key in ("gmail", "whatsapp", "telegram_contact", "address",
+                "availability", "facebook"):
+        raw = _clean(data.get(key))
+        if raw:
+            ok, value, err = _validate_field(key, raw)
+            if not ok:
+                return 400, {"ok": False, "error": f"{key}: invalid"}
+            fields[key] = value
+    if not fields.get("address"):
+        return 400, {"ok": False, "error": "address required"}
+    phone = "".join(ch for ch in _clean(data.get("phone"), 30)
+                    if ch.isdigit() or ch == "+")
+    if phone and len("".join(ch for ch in phone if ch.isdigit())) < 10:
+        return 400, {"ok": False, "error": "phone: invalid"}
+    if not (phone or fields.get("whatsapp") or fields.get("gmail")
+            or fields.get("telegram_contact") or fields.get("facebook")):
+        return 400, {"ok": False, "error":
+                     "at least one contact (phone/whatsapp/telegram/"
+                     "gmail/facebook) required"}
+    last = _clean(data.get("last_donation"), 30) or None
+    if last:
+        try:
+            last = datetime.fromisoformat(last).replace(
+                tzinfo=timezone.utc).isoformat()
+        except ValueError:
+            return 400, {"ok": False, "error": "last_donation: use YYYY-MM-DD"}
+    upazila = _clean(data.get("upazila"), 100) or None
+    union = _clean(data.get("union_name") or data.get("union"), 100) or None
+    now = datetime.now(timezone.utc).isoformat()
+    with db() as c:
+        # Same person re-registering from website: update, don't duplicate.
+        row = None
+        if phone:
+            row = c.execute("SELECT user_id FROM users WHERE phone=?",
+                            (phone,)).fetchone()
+        if row is None and fields.get("gmail"):
+            row = c.execute("SELECT user_id FROM users WHERE gmail=?",
+                            (fields["gmail"],)).fetchone()
+        if row is not None:
+            uid = row["user_id"]
+            c.execute(
+                "UPDATE users SET full_name=?, district=?, blood_group=?, "
+                "phone=COALESCE(NULLIF(?,''),phone), is_donor=1, "
+                "activated=1, consent=1, upazila=?, union_name=?, "
+                "last_donation=COALESCE(?,last_donation) WHERE user_id=?",
+                (name, district, group, phone, upazila, union, last, uid))
+        else:
+            uid = -int(time.time() * 1000)  # website donor, no Telegram id
+            while c.execute("SELECT 1 FROM users WHERE user_id=?",
+                            (uid,)).fetchone():
+                uid -= 1
+            c.execute(
+                "INSERT INTO users(user_id,name,full_name,district,"
+                "blood_group,phone,is_donor,activated,created,upazila,"
+                "union_name,last_donation,source,consent) "
+                "VALUES(?,?,?,?,?,?,1,1,?,?,?,?,?,1)",
+                (uid, name, name, district, group, phone or None, now,
+                 upazila, union, last, "website"))
+        for key, value in fields.items():
+            c.execute(f"UPDATE users SET {key}=? WHERE user_id=?",
+                      (value, uid))
+        donor = c.execute("SELECT * FROM users WHERE user_id=?",
+                          (uid,)).fetchone()
+    return 201, {"ok": True, "donor": _public_donor(donor)}
+
+
+def api_create_request(data):
+    if not isinstance(data, dict):
+        return 400, {"ok": False, "error": "JSON object required"}
+    district = _clean(data.get("district"), 50)
+    group = _clean(data.get("blood_group"), 5).upper()
+    details = _clean(data.get("details"), 1000)
+    scope = _clean(data.get("scope"), 20) or "division"
+    if district not in DISTRICTS:
+        return 400, {"ok": False, "error": "valid district required"}
+    if group not in BLOOD_GROUPS:
+        return 400, {"ok": False, "error": "valid blood_group required"}
+    if len(details) < 5:
+        return 400, {"ok": False, "error": "details required"}
+    if scope not in ("division", "all"):
+        scope = "division"
+    division = division_of(district)
+    now = datetime.now(timezone.utc).isoformat()
+    with db() as c:
+        cur = c.execute(
+            "INSERT INTO requests(user_id,district,blood_group,details,"
+            "created,emergency,scope,division,source,contact_name,"
+            "contact_phone,contact_whatsapp,contact_telegram) "
+            "VALUES(0,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (district, group, details, now,
+             1 if data.get("emergency") else 0, scope, division, "website",
+             _clean(data.get("contact_name"), 100) or None,
+             _clean(data.get("contact_phone"), 30) or None,
+             _clean(data.get("contact_whatsapp"), 30) or None,
+             _clean(data.get("contact_telegram"), 100) or None))
+        rid = cur.lastrowid
+        if scope == "all":
+            targets = c.execute(
+                "SELECT user_id,district FROM users WHERE activated=1 "
+                "AND user_id>0").fetchall()
+        else:
+            marks = ",".join("?" * len(DIVISIONS[division]))
+            targets = c.execute(
+                f"SELECT user_id,district FROM users WHERE district IN "
+                f"({marks}) AND activated=1 AND user_id>0",
+                DIVISIONS[division]).fetchall()
+    return 201, {"ok": True, "id": rid, "district": district,
+                 "division": division, "blood_group": group,
+                 "scope": scope, "_targets": [
+                     (t["user_id"], t["district"]) for t in targets]}
+
+
+async def _notify_website_request(app, result, data):
+    contact = (_clean(data.get("contact_name"), 100)
+               or _clean(data.get("contact_phone"), 30) or "website")
+    if data.get("contact_phone"):
+        contact += f" 📱 {data['contact_phone']}"
+    for uid, rdistrict in result.pop("_targets", []):
+        try:
+            await app.bot.send_message(
+                uid,
+                f"{'🚨 জরুরি! ' if data.get('emergency') else ''}"
+                f"রক্ত দরকার! (website থেকে)\n"
+                f"{recipient_label(rdistrict, result['district'])}\n"
+                f"জেলা: {result['district']} ({result['division']} বিভাগ)\n"
+                f"Blood group: {result['blood_group']}\n"
+                f"বিবরণ: {_clean(data.get('details'), 1000)}\n"
+                f"যোগাযোগ: {contact}\n"
+                "⚠️ টাকা লেনদেন করো না, হাসপাতালে যাচাই করে রক্ত দাও।")
+        except Exception:
+            pass
+
+
+def _make_api_handlers(app):
+    """Tornado handlers (tornado ships with PTB[webhooks])."""
+    import tornado.web
+
+    class Base(tornado.web.RequestHandler):
+        def set_default_headers(self):
+            self.set_header("Access-Control-Allow-Origin", "*")
+            self.set_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+            self.set_header("Access-Control-Allow-Headers", "Content-Type")
+            self.set_header("Content-Type", "application/json; charset=utf-8")
+
+        def options(self, *a):
+            self.set_status(204); self.finish()
+
+        def send_json(self, status, obj):
+            self.set_status(status)
+            self.finish(json.dumps(obj, ensure_ascii=False))
+
+        def params(self):
+            return {k: v[0].decode() for k, v in
+                    self.request.query_arguments.items()}
+
+        def body_json(self):
+            try:
+                return json.loads(self.request.body or b"{}")
+            except (ValueError, UnicodeDecodeError):
+                return None
+
+    class Donors(Base):
+        def get(self):
+            self.send_json(200, api_list_donors(self.params()))
+
+        def post(self):
+            data = self.body_json()
+            if data is None:
+                return self.send_json(400, {"ok": False,
+                                            "error": "invalid JSON"})
+            status, obj = api_create_donor(data)
+            self.send_json(status, obj)
+
+    class Requests(Base):
+        def get(self):
+            self.send_json(200, api_list_requests(self.params()))
+
+        async def post(self):
+            data = self.body_json()
+            if data is None:
+                return self.send_json(400, {"ok": False,
+                                            "error": "invalid JSON"})
+            status, obj = api_create_request(data)
+            if status == 201:
+                await _notify_website_request(app, obj, data)
+            obj.pop("_targets", None)
+            self.send_json(status, obj)
+
+    class Webhook(Base):
+        async def post(self):
+            try:
+                update = Update.de_json(
+                    json.loads(self.request.body or b"{}"), app.bot)
+            except (ValueError, UnicodeDecodeError):
+                return self.send_json(400, {"ok": False})
+            await app.update_queue.put(update)
+            self.send_json(200, {"ok": True})
+
+    class Health(Base):
+        def get(self):
+            self.send_json(200, {"ok": True, "service": "Blood Donor BD",
+                                 "api": ["/api/donors", "/api/requests"]})
+
+    return [("/", Health), ("/api/donors", Donors),
+            ("/api/requests", Requests), ("/webhook", Webhook)]
+
+
+async def _run_webhook_with_api(app, port, webhook_url):
+    import tornado.web
+    await app.initialize()          # runs post_init (commands + news job)
+    await app.start()               # processes update_queue
+    await app.bot.set_webhook(url=webhook_url.rstrip("/") + "/webhook")
+    server = tornado.web.Application(_make_api_handlers(app))
+    server.listen(port, address="0.0.0.0")
+    print(f"Startup: webhook+API listening port={port}", flush=True)
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await app.stop()
+        await app.shutdown()
+
+
 async def post_init(app):
     if getattr(app, "job_queue", None):
         app.job_queue.run_repeating(
@@ -1447,8 +1781,7 @@ def main():
     webhook_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
     if port and webhook_url:
         print(f"Startup: mode=webhook port={port}", flush=True)
-        app.run_webhook(listen="0.0.0.0", port=int(port), url_path="webhook",
-                        webhook_url=webhook_url.rstrip("/") + "/webhook")
+        asyncio.run(_run_webhook_with_api(app, int(port), webhook_url))
     else:
         print(f"Startup: mode=polling port={port or 'none'}", flush=True)
         app.run_polling()
