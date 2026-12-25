@@ -8,8 +8,13 @@ and donor search by district + blood group, with division fallback
 when the district has no donor of that group. Token from BOT_TOKEN
 env only — never hard-code it.
 """
+import asyncio
 import os
 import sqlite3
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 import sys
 import traceback
 from datetime import datetime, timedelta, timezone
@@ -113,6 +118,9 @@ def init_db():
             referrals INTEGER DEFAULT 0, full_name TEXT, gmail TEXT,
             whatsapp TEXT, telegram_contact TEXT, address TEXT,
             availability TEXT, facebook TEXT, upazila TEXT, union_name TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS news(
+            link TEXT PRIMARY KEY, title TEXT, published TEXT,
+            fetched TEXT)""")
         c.execute("""CREATE TABLE IF NOT EXISTS requests(
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
             district TEXT, blood_group TEXT, details TEXT, created TEXT,
@@ -264,7 +272,8 @@ def menu():
         [InlineKeyboardButton("📍 জেলা বদলাও", callback_data="change_district"),
          InlineKeyboardButton("👥 বন্ধুদের Invite", callback_data="invite")],
         [InlineKeyboardButton("🗺️ বিভাগ অনুযায়ী", callback_data="division"),
-         InlineKeyboardButton("ℹ️ সাহায্য / নিয়ম", callback_data="help")],
+         InlineKeyboardButton("📰 রক্তদান News", callback_data="news")],
+        [InlineKeyboardButton("ℹ️ সাহায্য / নিয়ম", callback_data="help")],
     ])
 
 
@@ -274,6 +283,7 @@ REPLY_LABELS = {
     "🌍 সব জেলার পোস্ট": "all_posts", "🩸 কে কে রক্ত দিতে চায়": "donors",
     "📍 জেলা বদলাও": "change_district", "👥 Invite": "invite",
     "ℹ️ সাহায্য": "help", "🗺️ বিভাগ অনুযায়ী": "division",
+    "📰 রক্তদান News": "news",
     "🏠 Menu": "menu",
 }
 
@@ -744,6 +754,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "menu":
         await show_home(q.message, user.id)
+    elif data == "news":
+        await show_news(q.message)
 
     elif data.startswith("dpage:"):
         parts = data.split(":")
@@ -1210,6 +1222,68 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_home(q.message, user.id)
 
 
+NEWS_QUERIES = ["Bangladesh blood donation", "রক্তদান বাংলাদেশ",
+                "blood donor Bangladesh", "রক্তদাতা বাংলাদেশ"]
+
+
+def _fetch_news_sync():
+    """Google News RSS: title + link + date only, no personal data."""
+    added = 0
+    for query in NEWS_QUERIES:
+        url = ("https://news.google.com/rss/search?q=" +
+               urllib.parse.quote(query) + "&hl=bn&gl=BD&ceid=BD:bn")
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                root = ET.fromstring(resp.read())
+        except Exception:
+            continue
+        with db() as c:
+            for item in root.iter("item"):
+                title = (item.findtext("title") or "").strip()
+                link = (item.findtext("link") or "").strip()
+                pub = (item.findtext("pubDate") or "").strip()
+                if not title or not link.startswith("http"):
+                    continue
+                try:
+                    published = parsedate_to_datetime(pub).astimezone(
+                        timezone.utc).isoformat()
+                except Exception:
+                    published = datetime.now(timezone.utc).isoformat()
+                cur = c.execute(
+                    "INSERT OR IGNORE INTO news(link,title,published,fetched)"
+                    " VALUES(?,?,?,?)",
+                    (link, title[:300], published,
+                     datetime.now(timezone.utc).isoformat()))
+                added += cur.rowcount
+    return added
+
+
+async def refresh_news(context=None):
+    return await asyncio.to_thread(_fetch_news_sync)
+
+
+async def show_news(message):
+    try:
+        await refresh_news()
+    except Exception:
+        pass
+    with db() as c:
+        rows = c.execute(
+            "SELECT * FROM news ORDER BY published DESC LIMIT 10").fetchall()
+    if not rows:
+        await message.reply_text(
+            "📰 এখন কোনো রক্তদান News পাওয়া যায়নি। পরে আবার চেষ্টা করো।",
+            reply_markup=menu())
+        return
+    lines = ["📰 রক্তদান News (সর্বশেষ)\n"]
+    for i, r in enumerate(rows, 1):
+        lines.append(f"{i}. {r['title']}\n   {(r['published'] or '')[:10]}"
+                     f"\n   {r['link']}")
+    await reply_long(message, "\n\n".join(lines), reply_markup=menu())
+
+
+
 class _FakeQuery:
     """Route reply-keyboard taps / commands through on_button logic."""
     def __init__(self, data, user, message):
@@ -1231,6 +1305,10 @@ def _command(data):
 
 
 async def post_init(app):
+    if getattr(app, "job_queue", None):
+        app.job_queue.run_repeating(
+            refresh_news, interval=6 * 3600, first=60,
+            name="blood-news-refresh")
     await app.bot.set_my_commands([
         BotCommand("start", "শুরু করো / Menu"),
         BotCommand("profile", "আমার Profile"),
@@ -1240,6 +1318,7 @@ async def post_init(app):
         BotCommand("posts", "সব জেলার পোস্ট"),
         BotCommand("donors", "কে কে রক্ত দিতে চায়"),
         BotCommand("division", "বিভাগ অনুযায়ী"),
+        BotCommand("news", "রক্তদান News"),
         BotCommand("help", "সাহায্য / নিয়ম"),
     ])
 
@@ -1253,7 +1332,7 @@ def main():
     for _cmd, _data in (("profile", "profile"), ("district", "change_district"),
                         ("donor", "donor"), ("request", "request"),
                         ("posts", "all_posts"), ("donors", "donors"),
-                        ("division", "division"), ("help", "help")):
+                        ("division", "division"), ("news", "news"), ("help", "help")):
         app.add_handler(CommandHandler(_cmd, _command(_data)))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
