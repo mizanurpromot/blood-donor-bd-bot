@@ -311,8 +311,37 @@ def main_keyboard():
                                is_persistent=True)
 
 
+async def present(message, text, reply_markup=None, edit=False):
+    """Show a screen: edit the tapped message in place (professional
+    bots never stack a new message per tap), fall back to a fresh
+    reply if editing is impossible (old/photo message, etc.)."""
+    if edit:
+        if isinstance(reply_markup, ReplyKeyboardMarkup):
+            reply_markup = menu()  # edits accept inline keyboards only
+        try:
+            await message.edit_message_text(text, reply_markup=reply_markup)
+            return
+        except Exception as exc:
+            if "not modified" in str(exc).lower():
+                return
+    await message.reply_text(text, reply_markup=reply_markup)
+
+
+class _EditMessage:
+    """Wraps a callback message so every reply_text() from on_button
+    and its helpers edits that same message instead of stacking."""
+    def __init__(self, message):
+        self._raw = message
+    @property
+    def chat_id(self):
+        return getattr(self._raw, "chat_id", None)
+    async def reply_text(self, text, reply_markup=None, **kw):
+        await present(self._raw, text, reply_markup=reply_markup, edit=True)
+
+
 async def reply_long(message, text, reply_markup=None):
-    """Telegram rejects messages over 4096 chars; send in chunks."""
+    """Telegram rejects messages over 4096 chars; send in chunks.
+    First chunk edits the tapped message; extra chunks are new."""
     chunks, cur = [], ""
     for line in text.split("\n"):
         line = line[:3500]
@@ -322,8 +351,10 @@ async def reply_long(message, text, reply_markup=None):
             cur = f"{cur}\n{line}" if cur else line
     if cur:
         chunks.append(cur)
+    raw = getattr(message, "_raw", message)
     for i, chunk in enumerate(chunks):
-        await message.reply_text(
+        target = message if i == 0 else raw
+        await target.reply_text(
             chunk, reply_markup=reply_markup if i == len(chunks) - 1 else None)
 
 
@@ -388,10 +419,11 @@ def district_in_division_markup(mode, division):
     return InlineKeyboardMarkup(rows)
 
 
-async def ask_upazila(message, context, next_step="home"):
+async def ask_upazila(message, context, next_step="home", prefix=""):
     context.user_data["awaiting"] = "upazila"
     context.user_data["upazila_next"] = next_step
     await message.reply_text(
+        prefix +
         "🏘️ তোমার উপজেলার নাম লিখে পাঠাও (যেমন: সদর, পলাশবাড়ী)।\n"
         "এটা optional — না দিতে চাইলে Skip করো।",
         reply_markup=InlineKeyboardMarkup([[
@@ -440,22 +472,22 @@ async def ask_request_scope(message, context):
         ]))
 
 
-async def show_home(message, user_id):
+async def show_home(message, user_id, prefix=""):
     row = get_user(user_id)
     if not row or not row["activated"]:
         await message.reply_text(
-            "স্বাগতম! অ্যাকাউন্ট active করতে আগে এগুলোতে join করো, "
+            prefix + "স্বাগতম! অ্যাকাউন্ট active করতে আগে এগুলোতে join করো, "
             "তারপর ✅ Join করেছি চাপ দাও।", reply_markup=gate_markup())
     elif not row["district"]:
         await message.reply_text(
-            "তুমি কোন বিভাগে থাকো? আগে বিভাগ, তারপর জেলা select করো — "
+            prefix + "তুমি কোন বিভাগে থাকো? আগে বিভাগ, তারপর জেলা select করো — "
             "তোমার জেলা ও পুরো বিভাগের রক্তের খবর পাবে। কেউ সারা "
             "বাংলাদেশে request পাঠালে সেই খবরও পাবে।",
             reply_markup=division_select_markup("own"))
     else:
         donors, users, districts = stats()
         await message.reply_text(
-            f"🩸 Blood Donor BD — সারা বাংলাদেশ\n"
+            prefix + f"🩸 Blood Donor BD — সারা বাংলাদেশ\n"
             f"তোমার জেলা: {row['district']} "
             f"({division_of(row['district'])} বিভাগ)"
             + (f", {_col(row, 'upazila')} উপজেলা"
@@ -546,7 +578,7 @@ def _validate_field(key, text):
     return True, text, ""
 
 
-async def ask_reg_field(message, context, index):
+async def ask_reg_field(message, context, index, prefix=""):
     if index >= len(REG_FIELDS):
         context.user_data.pop("awaiting", None)
         # Hierarchy: division > district > upazila (typed, optional).
@@ -576,7 +608,7 @@ async def ask_reg_field(message, context, index):
     markup = None if key == "address" else InlineKeyboardMarkup([[
         InlineKeyboardButton("⏭️ Skip", callback_data=f"reg_skip:{key}")]])
     await message.reply_text(
-        intro + prompt + f"\n({index + 1}/{len(REG_FIELDS)})",
+        prefix + intro + prompt + f"\n({index + 1}/{len(REG_FIELDS)})",
         reply_markup=markup)
 
 
@@ -749,6 +781,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     if q.message is None:
         return
+    # Real button tap -> edit that message in place for every screen.
+    # _FakeQuery (reply-keyboard/command) sits on the user's own
+    # message, which cannot be edited, so it replies normally.
+    msg = q.message if isinstance(q, _FakeQuery) else _EditMessage(q.message)
     user = q.from_user
     row = ensure_user(user)
     data = q.data
@@ -759,62 +795,62 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         with db() as c:
             c.execute("UPDATE users SET activated=1 WHERE user_id=?",
                       (user.id,))
-        await q.message.reply_text("🎉 তোমার অ্যাকাউন্ট active হয়ে গেছে!")
-        await show_home(q.message, user.id)
+        await show_home(msg, user.id,
+                        prefix="🎉 তোমার অ্যাকাউন্ট active হয়ে গেছে!\n\n")
         return
     if not row["activated"]:
-        await show_home(q.message, user.id)
+        await show_home(msg, user.id)
         return
 
     if data == "menu":
-        await show_home(q.message, user.id)
+        await show_home(msg, user.id)
     elif data == "news":
-        await show_news_menu(q.message, row)
+        await show_news_menu(msg, row)
     elif data.startswith("news:"):
         kind = data.split(":", 1)[1]
         if kind == "all":
-            await show_news(q.message, "all", None, row)
+            await show_news(msg, "all", None, row)
         elif kind == "my_district":
             if row["district"]:
-                await show_news(q.message, "district", row["district"], row)
+                await show_news(msg, "district", row["district"], row)
             else:
-                await q.message.reply_text(
+                await msg.reply_text(
                     "আগে তোমার জেলা select করো, অথবা জেলা বেছে নাও:",
                     reply_markup=news_scope_markup(row))
         elif kind == "my_division":
             if row["district"]:
-                await show_news(q.message, "division",
+                await show_news(msg, "division",
                                 division_of(row["district"]), row)
             else:
-                await q.message.reply_text(
+                await msg.reply_text(
                     "আগে তোমার জেলা select করো, অথবা বিভাগ বেছে নাও:",
                     reply_markup=news_scope_markup(row))
         elif kind == "choose":
-            await q.message.reply_text(
+            await msg.reply_text(
                 "📰 কোন বিভাগের News দেখবে? বিভাগ select করো, "
                 "তারপর জেলা বেছে নিতে পারবে:",
                 reply_markup=division_select_markup("news"))
         elif kind.startswith("division:"):
             division = _division_from_idx(kind.split(":", 1)[1])
             if division:
-                await show_news(q.message, "division", division, row)
+                await show_news(msg, "division", division, row)
             else:
-                await show_news_menu(q.message, row)
+                await show_news_menu(msg, row)
         else:
-            await show_news_menu(q.message, row)
+            await show_news_menu(msg, row)
 
     elif data.startswith("dpage:"):
         parts = data.split(":")
         if len(parts) != 3 or not parts[2].lstrip("-").isdigit():
-            await show_home(q.message, user.id); return
+            await show_home(msg, user.id); return
         _, mode, page = parts
-        await q.message.reply_text("জেলা select করো:",
+        await msg.reply_text("জেলা select করো:",
                                    reply_markup=district_markup(mode, int(page)))
 
     elif data.startswith("dpick:"):
         parts = data.split(":")
         if len(parts) != 3 or not parts[2].isdigit() or int(parts[2]) >= len(DISTRICTS):
-            await show_home(q.message, user.id); return
+            await show_home(msg, user.id); return
         _, mode, idx = parts
         district = DISTRICTS[int(idx)]
         if mode in ("own", "change"):
@@ -822,35 +858,36 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 c.execute("UPDATE users SET district=?, upazila=NULL, "
                           "union_name=NULL WHERE user_id=?",
                           (district, user.id))
-            await q.message.reply_text(
-                f"✅ তোমার জেলা: {district} ({division_of(district)} বিভাগ)\n"
-                f"এখন থেকে {district} জেলা ও পুরো "
-                f"{division_of(district)} বিভাগের রক্তের খবর পাবে; কেউ "
-                "সারা বাংলাদেশে request পাঠালে তাও পাবে।")
-            await ask_upazila(q.message, context)
+            await ask_upazila(
+                msg, context,
+                prefix=f"✅ তোমার জেলা: {district} "
+                       f"({division_of(district)} বিভাগ)\n"
+                       f"এখন থেকে {district} জেলা ও পুরো "
+                       f"{division_of(district)} বিভাগের রক্তের খবর পাবে; "
+                       "কেউ সারা বাংলাদেশে request পাঠালে তাও পাবে।\n\n")
         elif mode == "search":
             context.user_data["search_district"] = district
-            await q.message.reply_text(
+            await msg.reply_text(
                 f"{district} জেলায় কোন blood group খুঁজছো?",
                 reply_markup=group_markup("sgroup"))
         elif mode == "request":
             context.user_data["request_district"] = district
-            await ask_request_scope(q.message, context)
+            await ask_request_scope(msg, context)
         elif mode == "news":
-            await show_news(q.message, "district", district, row)
+            await show_news(msg, "district", district, row)
         else:
-            await show_home(q.message, user.id)
+            await show_home(msg, user.id)
 
     elif data == "change_district":
-        await q.message.reply_text(
+        await msg.reply_text(
             "নতুন বিভাগ select করো, তারপর জেলা:",
             reply_markup=division_select_markup("change"))
 
     elif data.startswith("divlist:"):
         mode = data.split(":", 1)[1]
         if mode not in ("own", "change", "search", "request", "news"):
-            await show_home(q.message, user.id); return
-        await q.message.reply_text(
+            await show_home(msg, user.id); return
+        await msg.reply_text(
             "বিভাগ select করো:", reply_markup=division_select_markup(mode))
 
     elif data.startswith("divsel:"):
@@ -858,49 +895,49 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         division = _division_from_idx(parts[2]) if len(parts) == 3 else None
         if not division or parts[1] not in ("own", "change", "search",
                                             "request", "news"):
-            await show_home(q.message, user.id); return
+            await show_home(msg, user.id); return
         if parts[1] == "news":
-            await q.message.reply_text(
+            await msg.reply_text(
                 f"🗺️ {division} বিভাগের News, নাকি নির্দিষ্ট জেলার?",
                 reply_markup=news_division_markup(division))
             return
-        await q.message.reply_text(
+        await msg.reply_text(
             f"🗺️ {division} বিভাগ — জেলা select করো:",
             reply_markup=district_in_division_markup(parts[1], division))
 
     elif data == "upazila_skip":
         context.user_data.pop("awaiting", None)
         nxt = context.user_data.pop("upazila_next", "home")
-        await ask_union(q.message, context, next_step=nxt)
+        await ask_union(msg, context, next_step=nxt)
 
     elif data == "union_skip":
         context.user_data.pop("awaiting", None)
         nxt = context.user_data.pop("union_next", "home")
-        await _after_location(q.message, context, user.id, nxt)
+        await _after_location(msg, context, user.id, nxt)
 
     elif data == "set_upazila":
         if not row["district"]:
-            await show_home(q.message, user.id); return
-        await ask_upazila(q.message, context)
+            await show_home(msg, user.id); return
+        await ask_upazila(msg, context)
 
     elif data == "donor":
         context.user_data.pop("location_asked", None)
         if not row["district"]:
-            await show_home(q.message, user.id)
+            await show_home(msg, user.id)
             return
-        await q.message.reply_text("তোমার blood group কোনটি?",
+        await msg.reply_text("তোমার blood group কোনটি?",
                                    reply_markup=group_markup("dgroup"))
 
     elif data.startswith("dgroup:"):
         _i = data.split(":")[1]
         if not _i.isdigit() or int(_i) >= len(BLOOD_GROUPS):
-            await show_home(q.message, user.id); return
+            await show_home(msg, user.id); return
         group = BLOOD_GROUPS[int(_i)]
         with db() as c:
             c.execute("UPDATE users SET blood_group=?, is_donor=1 "
                       "WHERE user_id=?", (group, user.id))
         context.user_data["awaiting"] = "phone"
-        await q.message.reply_text(
+        await msg.reply_text(
             f"Blood group: {group} ✅\nতোমার mobile number লিখে পাঠাও "
             "(donor খুঁজলে মানুষ যোগাযোগ করতে পারবে), অথবা Skip করো।",
             reply_markup=InlineKeyboardMarkup([[
@@ -908,37 +945,38 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "phone_skip":
         context.user_data.pop("awaiting", None)
-        await ask_last_donation(q.message, context)
+        await ask_last_donation(msg, context)
 
     elif data == "donation_skip":
         context.user_data.pop("awaiting", None)
-        await ask_reg_field(q.message, context, 0)
+        await ask_reg_field(msg, context, 0)
 
     elif data.startswith("reg_skip:"):
         key = data.split(":", 1)[1]
         if key not in REG_KEYS:
-            await show_home(q.message, user.id); return
+            await show_home(msg, user.id); return
         if key == "address":  # full address is required, cannot skip
-            await q.message.reply_text(
-                "📍 সম্পূর্ণ ঠিকানা বাধ্যতামূলক — Skip করা যাবে না। "
-                "ইউনিয়ন না থাকলে বিভাগ/জেলা/উপজেলা লিখলেই যথেষ্ট।")
-            await ask_reg_field(q.message, context, REG_KEYS.index(key))
+            await ask_reg_field(
+                msg, context, REG_KEYS.index(key),
+                prefix="📍 সম্পূর্ণ ঠিকানা বাধ্যতামূলক — Skip করা যাবে না। "
+                       "ইউনিয়ন না থাকলে বিভাগ/জেলা/উপজেলা লিখলেই "
+                       "যথেষ্ট।\n\n")
             return
-        await ask_reg_field(q.message, context, REG_KEYS.index(key) + 1)
+        await ask_reg_field(msg, context, REG_KEYS.index(key) + 1)
 
     elif data == "search":
-        await q.message.reply_text(
+        await msg.reply_text(
             "কোন বিভাগে donor খুঁজছো? আগে বিভাগ, তারপর জেলা:",
             reply_markup=division_select_markup("search"))
 
     elif data.startswith("sgroup:"):
         _i = data.split(":")[1]
         if not _i.isdigit() or int(_i) >= len(BLOOD_GROUPS):
-            await show_home(q.message, user.id); return
+            await show_home(msg, user.id); return
         group = BLOOD_GROUPS[int(_i)]
         district = context.user_data.pop("search_district", row["district"])
         if not district:
-            await show_home(q.message, user.id); return
+            await show_home(msg, user.id); return
         division = division_of(district)
         with db() as c:
             donors = c.execute(
@@ -970,13 +1008,13 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text = (f"{district} জেলা ও {division} বিভাগে {group} donor "
                     "এখনো register করেনি। 🚨 রক্ত দরকার button দিয়ে "
                     "request পাঠাতে পারো — চাইলে সারা বাংলাদেশেও পাঠানো যায়।")
-        await reply_long(q.message, text, reply_markup=menu())
+        await reply_long(msg, text, reply_markup=menu())
 
     elif data == "request":
         if not row["district"]:
-            await show_home(q.message, user.id)
+            await show_home(msg, user.id)
             return
-        await q.message.reply_text(
+        await msg.reply_text(
             "কোন জেলায় রক্ত দরকার?",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton(f"📍 আমার জেলা ({row['district']})",
@@ -987,33 +1025,33 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "request_own":
         if not row["district"]:
-            await show_home(q.message, user.id); return
+            await show_home(msg, user.id); return
         context.user_data["request_district"] = row["district"]
-        await ask_request_scope(q.message, context)
+        await ask_request_scope(msg, context)
 
     elif data.startswith("scope:"):
         scope = data.split(":", 1)[1]
         if scope not in ("district", "division", "all") or \
                 not context.user_data.get("request_district"):
-            await show_home(q.message, user.id); return
+            await show_home(msg, user.id); return
         context.user_data["request_scope"] = scope
         district = context.user_data["request_district"]
-        await q.message.reply_text(
+        await msg.reply_text(
             f"খবর যাবে: {scope_label(scope, district)}\n"
             "কোন blood group দরকার?",
             reply_markup=group_markup("rgroup"))
 
     elif data == "request_other":
-        await q.message.reply_text(
+        await msg.reply_text(
             "বিভাগ select করো, তারপর জেলা:",
             reply_markup=division_select_markup("request"))
 
     elif data.startswith("rgroup:"):
         _i = data.split(":")[1]
         if not _i.isdigit() or int(_i) >= len(BLOOD_GROUPS):
-            await show_home(q.message, user.id); return
+            await show_home(msg, user.id); return
         context.user_data["request_group"] = BLOOD_GROUPS[int(_i)]
-        await q.message.reply_text(
+        await msg.reply_text(
             "এটা কি জরুরি (আজই লাগবে)?",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🚨 হ্যাঁ, জরুরি", callback_data="emg:1")],
@@ -1022,10 +1060,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("emg:"):
         if not context.user_data.get("request_district") or not context.user_data.get("request_group"):
-            await show_home(q.message, user.id); return
+            await show_home(msg, user.id); return
         context.user_data["request_emergency"] = 1 if data.split(":")[1] == "1" else 0
         context.user_data["awaiting"] = "request_details"
-        await q.message.reply_text(
+        await msg.reply_text(
             "হাসপাতালের নাম, কখন লাগবে, যোগাযোগের number — সব লিখে পাঠাও।\n"
             f"নোট: এই request {REQUEST_EXPIRY_HOURS} ঘণ্টা পর মেয়াদ শেষ ধরা হবে।")
 
@@ -1050,7 +1088,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"{scope_label(_col(p, 'scope') or 'district', p['district'])}\n"
                     f"{p['details']}\n🕐 {when}")
             text = "\n".join(lines)
-        await reply_long(q.message, text, reply_markup=menu())
+        await reply_long(msg, text, reply_markup=menu())
 
     elif data == "donors":
         rows = [[InlineKeyboardButton("সব group", callback_data="donors_all")]]
@@ -1058,7 +1096,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             rows.append([InlineKeyboardButton(
                 g, callback_data=f"donors_group:{i + j}")
                 for j, g in enumerate(BLOOD_GROUPS[i:i + 4])])
-        await q.message.reply_text(
+        await msg.reply_text(
             "🩸 কে কে রক্ত দিতে চায় — কোন blood group দেখবে?",
             reply_markup=InlineKeyboardMarkup(rows))
 
@@ -1068,7 +1106,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             _i = data.split(":")[1]
             if not _i.isdigit() or int(_i) >= len(BLOOD_GROUPS):
-                await show_home(q.message, user.id); return
+                await show_home(msg, user.id); return
             group = BLOOD_GROUPS[int(_i)]
         with db() as c:
             if group:
@@ -1086,17 +1124,17 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             lines = [title]
             lines += [donor_line(d) for d in donors]
             text = "\n".join(lines)
-        await reply_long(q.message, text, reply_markup=menu())
+        await reply_long(msg, text, reply_markup=menu())
 
     elif data == "division":
-        await q.message.reply_text(
+        await msg.reply_text(
             "🗺️ কোন বিভাগ দেখবে? (বাংলাদেশের ৮টি বিভাগ)",
             reply_markup=division_markup())
 
     elif data.startswith("divpick:"):
         division = _division_from_idx(data.split(":", 1)[1])
         if not division:
-            await show_home(q.message, user.id); return
+            await show_home(msg, user.id); return
         idx = DIVISION_NAMES.index(division)
         districts = DIVISIONS[division]
         marks = ",".join("?" * len(districts))
@@ -1107,7 +1145,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             n_users = c.execute(
                 f"SELECT COUNT(*) n FROM users WHERE activated=1 "
                 f"AND district IN ({marks})", districts).fetchone()["n"]
-        await q.message.reply_text(
+        await msg.reply_text(
             f"🗺️ {division} বিভাগ ({len(districts)} জেলা)\n"
             f"জেলাসমূহ: {', '.join(districts)}\n"
             f"📊 Donor: {n_donors} জন | User: {n_users} জন",
@@ -1125,7 +1163,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("divdonors:"):
         division = _division_from_idx(data.split(":", 1)[1])
         if not division:
-            await show_home(q.message, user.id); return
+            await show_home(msg, user.id); return
         districts = DIVISIONS[division]
         marks = ",".join("?" * len(districts))
         with db() as c:
@@ -1139,19 +1177,19 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             lines = [f"🩸 {division} বিভাগের donor ({len(donors)} জন):"]
             lines += [donor_line(d) for d in donors]
             text = "\n".join(lines)
-        await reply_long(q.message, text, reply_markup=menu())
+        await reply_long(msg, text, reply_markup=menu())
 
     elif data.startswith("divsearch:"):
         division = _division_from_idx(data.split(":", 1)[1])
         if not division:
-            await show_home(q.message, user.id); return
+            await show_home(msg, user.id); return
         idx = DIVISION_NAMES.index(division)
         rows = []
         for i in range(0, len(BLOOD_GROUPS), 4):
             rows.append([InlineKeyboardButton(
                 g, callback_data=f"divsgroup:{idx}:{i + j}")
                 for j, g in enumerate(BLOOD_GROUPS[i:i + 4])])
-        await q.message.reply_text(
+        await msg.reply_text(
             f"{division} বিভাগে কোন blood group খুঁজছো?",
             reply_markup=InlineKeyboardMarkup(rows))
 
@@ -1160,7 +1198,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         division = _division_from_idx(parts[1]) if len(parts) == 3 else None
         if not division or not parts[2].isdigit() or \
                 int(parts[2]) >= len(BLOOD_GROUPS):
-            await show_home(q.message, user.id); return
+            await show_home(msg, user.id); return
         group = BLOOD_GROUPS[int(parts[2])]
         districts = DIVISIONS[division]
         marks = ",".join("?" * len(districts))
@@ -1177,12 +1215,12 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                      f"({len(donors)} জন):"]
             lines += [donor_line(d, group) for d in donors]
             text = "\n".join(lines)
-        await reply_long(q.message, text, reply_markup=menu())
+        await reply_long(msg, text, reply_markup=menu())
 
     elif data.startswith("divposts:"):
         division = _division_from_idx(data.split(":", 1)[1])
         if not division:
-            await show_home(q.message, user.id); return
+            await show_home(msg, user.id); return
         districts = DIVISIONS[division]
         marks = ",".join("?" * len(districts))
         with db() as c:
@@ -1208,19 +1246,19 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"{scope_label(_col(post, 'scope') or 'district', post['district'])}\n"
                     f"{post['details']}\n🕐 {when}")
             text = "\n".join(lines)
-        await reply_long(q.message, text, reply_markup=menu())
+        await reply_long(msg, text, reply_markup=menu())
 
     elif data == "invite":
         me = await context.bot.get_me()
         count = row["referrals"] or 0
-        await q.message.reply_text(
+        await msg.reply_text(
             f"👥 তোমার invite link:\nhttps://t.me/{me.username}?start=ref_{user.id}\n\n"
             f"এই link দিয়ে এখন পর্যন্ত {count} জন join করেছে।\n"
             "বন্ধুদের পাঠাও — যত donor বাড়বে, তত প্রাণ বাঁচবে।",
             reply_markup=menu())
 
     elif data == "help":
-        await q.message.reply_text(
+        await msg.reply_text(
             "ℹ️ সাহায্য / নিয়ম\n\n"
             "1️⃣ নিজের জেলা select করো — নিজের জেলার রক্তের খবর পাবে।\n"
             "2️⃣ Donor register করলে তোমার blood group ও জেলা list-এ থাকবে।\n"
@@ -1247,7 +1285,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         def _v(k):
             return _col(row, k) or "দেওয়া হয়নি"
         wa_link = _wa_link(_col(row, "whatsapp"))
-        await q.message.reply_text(
+        await msg.reply_text(
             f"👤 {_col(row, 'full_name') or row['name']}\n"
             f"📍 জেলা: {row['district'] or 'select করা হয়নি'}"
             + (f" ({division_of(row['district'])} বিভাগ)"
@@ -1272,7 +1310,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                        callback_data="set_upazila")]]
                 + menu().inline_keyboard))
     else:
-        await show_home(q.message, user.id)
+        await show_home(msg, user.id)
 
 
 NEWS_QUERIES = ["Bangladesh blood donation", "রক্তদান বাংলাদেশ",
