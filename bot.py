@@ -7,13 +7,15 @@ request broadcast. Token from BOT_TOKEN env only — never hard-code it.
 """
 import os
 import sqlite3
+import sys
+import traceback
 from datetime import datetime, timedelta, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").split(",")
              if x.strip().isdigit()}
 DB_PATH = os.environ.get("DATABASE_PATH", "bot.db")
@@ -569,19 +571,28 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN environment variable is missing or empty")
     init_db()
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
-    port = os.environ.get("PORT")
-    webhook_url = os.environ.get("RENDER_EXTERNAL_URL", "")
+    port = os.environ.get("PORT", "").strip()
+    webhook_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
     if port and webhook_url:
+        print(f"Startup: mode=webhook port={port}", flush=True)
         app.run_webhook(listen="0.0.0.0", port=int(port), url_path="webhook",
                         webhook_url=webhook_url.rstrip("/") + "/webhook")
     else:
+        print(f"Startup: mode=polling port={port or 'none'}", flush=True)
         app.run_polling()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        print("Fatal startup/runtime error:", file=sys.stderr, flush=True)
+        traceback.print_exc()
+        raise
