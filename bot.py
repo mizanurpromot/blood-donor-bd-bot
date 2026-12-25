@@ -69,7 +69,9 @@ def init_db():
             district TEXT, blood_group TEXT, phone TEXT,
             is_donor INTEGER DEFAULT 0, activated INTEGER DEFAULT 0,
             created TEXT, last_donation TEXT, referred_by INTEGER,
-            referrals INTEGER DEFAULT 0)""")
+            referrals INTEGER DEFAULT 0, full_name TEXT, gmail TEXT,
+            whatsapp TEXT, telegram_contact TEXT, address TEXT,
+            availability TEXT, facebook TEXT)""")
         c.execute("""CREATE TABLE IF NOT EXISTS requests(
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
             district TEXT, blood_group TEXT, details TEXT, created TEXT,
@@ -78,7 +80,11 @@ def init_db():
         # profile / invite / search / all-posts with KeyError).
         for table, cols in (
             ("users", {"last_donation": "TEXT", "referred_by": "INTEGER",
-                       "referrals": "INTEGER DEFAULT 0"}),
+                       "referrals": "INTEGER DEFAULT 0",
+                       "full_name": "TEXT", "gmail": "TEXT",
+                       "whatsapp": "TEXT", "telegram_contact": "TEXT",
+                       "address": "TEXT", "availability": "TEXT",
+                       "facebook": "TEXT"}),
             ("requests", {"emergency": "INTEGER DEFAULT 0"}),
         ):
             have = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
@@ -135,22 +141,50 @@ def eligibility(last_donation):
     return True, f"✅ রক্ত দিতে প্রস্তুত (শেষ দান {days} দিন আগে)"
 
 
-def donor_line(d, group=None):
-    contact = []
-    if d["username"]:
-        contact.append(f"@{d['username']}")
-    if d["phone"]:
-        contact.append(d["phone"])
-    line = (f"• {d['name']} — {group or d['blood_group']}, {d['district']}"
-            + (f" — {' / '.join(contact)}" if contact else ""))
+def _col(d, key):
     try:
-        _, note = eligibility(d["last_donation"])
+        return d[key]
     except (KeyError, IndexError):
-        note = ""
-    if note:
-        line += f"\n   {note}"
-    return line
+        return None
 
+
+def _wa_link(number):
+    digits = "".join(ch for ch in (number or "") if ch.isdigit())
+    if digits.startswith("0"):
+        digits = "88" + digits
+    return f"https://wa.me/{digits}" if len(digits) >= 10 else None
+
+
+def donor_line(d, group=None):
+    name = _col(d, "full_name") or d["name"]
+    lines = [f"• {name} — {group or d['blood_group']}, {d['district']}"]
+    contact = []
+    if d["phone"]:
+        contact.append(f"📱 {d['phone']}")
+    wa = _col(d, "whatsapp")
+    if wa:
+        link = _wa_link(wa)
+        contact.append(f"💬 WhatsApp: {wa}" + (f" ({link})" if link else ""))
+    tg = _col(d, "telegram_contact")
+    if tg:
+        contact.append(f"✈️ Telegram: {tg}" if tg.startswith("@") or tg[0].isdigit()
+                       else f"✈️ Telegram: https://t.me/{tg}")
+    elif d["username"]:
+        contact.append(f"✈️ https://t.me/{d['username']}")
+    if _col(d, "gmail"):
+        contact.append(f"✉️ {_col(d, 'gmail')}")
+    if _col(d, "facebook"):
+        contact.append(f"📘 {_col(d, 'facebook')}")
+    if contact:
+        lines.append("   " + " / ".join(contact))
+    if _col(d, "address"):
+        lines.append(f"   📍 ঠিকানা/এলাকা: {_col(d, 'address')}")
+    if _col(d, "availability"):
+        lines.append(f"   🕐 কবে free: {_col(d, 'availability')}")
+    _, note = eligibility(_col(d, "last_donation"))
+    if note:
+        lines.append(f"   {note}")
+    return "\n".join(lines)
 
 def join_links():
     raw = DEFAULT_JOIN_LINKS  # gate: Blood Donor group/channel only
@@ -299,6 +333,71 @@ async def ask_last_donation(message, context):
                                  callback_data="donation_skip")]]))
 
 
+REG_FIELDS = [
+    ("full_name", "👤 তোমার পুরো নাম লিখে পাঠাও (যেমন: মোঃ রহিম উদ্দিন)।"),
+    ("gmail", "✉️ তোমার Gmail address লিখে পাঠাও।"),
+    ("whatsapp", "💬 WhatsApp number লিখে পাঠাও (phone number-ই WhatsApp হলে সেটাই দাও)।"),
+    ("telegram_contact", "✈️ Telegram number অথবা username লিখে পাঠাও (যেমন: @username)।"),
+    ("address", "📍 তুমি কোথায় থাকো? ঠিকানা / এলাকা লিখে পাঠাও (যেমন: গাইবান্ধা সদর, স্টেশন রোড)।"),
+    ("availability", "🕐 তুমি কবে / কখন free থাকো রক্ত দিতে? লিখে পাঠাও (যেমন: শুক্রবার সারাদিন, প্রতিদিন সন্ধ্যার পর)।"),
+    ("facebook", "📘 তোমার Facebook profile link লিখে পাঠাও।"),
+]
+REG_KEYS = [k for k, _ in REG_FIELDS]
+
+
+def _validate_field(key, text):
+    """Light validation; return (ok, stored_value, error_msg)."""
+    text = text.strip()[:300]
+    if key == "gmail":
+        if "@" not in text or "." not in text.split("@")[-1] or " " in text:
+            return False, None, "সঠিক Gmail address দাও (যেমন: name@gmail.com), অথবা Skip করো।"
+        return True, text.lower(), ""
+    if key == "whatsapp":
+        digits = "".join(ch for ch in text if ch.isdigit() or ch == "+")
+        if len("".join(ch for ch in digits if ch.isdigit())) < 10:
+            return False, None, "সঠিক WhatsApp number দাও, অথবা Skip করো।"
+        return True, digits, ""
+    if key == "telegram_contact":
+        value = text.replace("https://t.me/", "").replace("t.me/", "").strip()
+        if len(value) < 3:
+            return False, None, "Telegram number/username ঠিক করে দাও, অথবা Skip করো।"
+        return True, value, ""
+    if key == "facebook":
+        value = text
+        if "facebook.com" not in value and "fb.com" not in value:
+            if value.startswith("http") or " " in value or len(value) < 3:
+                return False, None, "Facebook profile link দাও, অথবা Skip করো।"
+            value = f"https://www.facebook.com/{value.lstrip('@')}"
+        elif not value.startswith("http"):
+            value = "https://" + value
+        return True, value, ""
+    if len(text) < 2:
+        return False, None, "আরেকটু বিস্তারিত লিখে পাঠাও, অথবা Skip করো।"
+    return True, text, ""
+
+
+async def ask_reg_field(message, context, index):
+    if index >= len(REG_FIELDS):
+        context.user_data.pop("awaiting", None)
+        await message.reply_text(
+            "✅ Donor registration সম্পূর্ণ! তোমার জেলায় রক্ত দরকার হলে "
+            "খবর পাবে। Profile থেকে সব তথ্য দেখতে পারো।",
+            reply_markup=menu())
+        return
+    key, prompt = REG_FIELDS[index]
+    context.user_data["awaiting"] = f"reg:{key}"
+    intro = ""
+    if index == 0:
+        intro = ("আরও কিছু তথ্য দিলে রক্ত যার দরকার সে সহজে তোমার সাথে "
+                 "যোগাযোগ করতে পারবে — এক ঠিকানায় না পেলে অন্য ঠিকানায়।\n"
+                 "⚠️ যেসব তথ্য দেবে সেগুলো রক্ত খোঁজা মানুষেরা donor list-এ "
+                 "দেখতে পাবে। প্রতিটাই optional, চাইলে Skip করতে পারো।\n\n")
+    await message.reply_text(
+        intro + prompt + f"\n({index + 1}/{len(REG_FIELDS)})",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("⏭️ Skip", callback_data=f"reg_skip:{key}")]]))
+
+
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     row = ensure_user(user)
@@ -338,8 +437,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 c.execute("UPDATE users SET last_donation=? WHERE user_id=?",
                           (value, user.id))
             ready, note = eligibility(value)
-            await update.message.reply_text(
-                f"✅ Donor registration সম্পূর্ণ!\n{note}", reply_markup=menu())
+            if note:
+                await update.message.reply_text(note)
+            await ask_reg_field(update.message, context, 0)
         else:
             await update.message.reply_text(
                 "তারিখটা বুঝতে পারিনি। উদাহরণ: 2026-10-05 — আবার লিখে পাঠাও, "
@@ -347,6 +447,23 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=InlineKeyboardMarkup([[
                     InlineKeyboardButton("⏭️ Skip", callback_data="donation_skip")]]))
             context.user_data["awaiting"] = "last_donation"
+    elif awaiting and awaiting.startswith("reg:"):
+        key = awaiting[4:]
+        if key not in REG_KEYS:
+            context.user_data.pop("awaiting", None)
+            await show_home(update.message, user.id)
+            return
+        ok, value, err = _validate_field(key, text)
+        if not ok:
+            await update.message.reply_text(
+                err, reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("⏭️ Skip",
+                                         callback_data=f"reg_skip:{key}")]]))
+            return
+        with db() as c:
+            c.execute(f"UPDATE users SET {key}=? WHERE user_id=?",
+                      (value, user.id))
+        await ask_reg_field(update.message, context, REG_KEYS.index(key) + 1)
     elif awaiting == "request_details":
         context.user_data.pop("awaiting", None)
         district = context.user_data.pop("request_district", None)
@@ -481,9 +598,13 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "donation_skip":
         context.user_data.pop("awaiting", None)
-        await q.message.reply_text(
-            "✅ Donor registration সম্পূর্ণ! তোমার জেলায় রক্ত দরকার হলে "
-            "খবর পাবে।", reply_markup=menu())
+        await ask_reg_field(q.message, context, 0)
+
+    elif data.startswith("reg_skip:"):
+        key = data.split(":", 1)[1]
+        if key not in REG_KEYS:
+            await show_home(q.message, user.id); return
+        await ask_reg_field(q.message, context, REG_KEYS.index(key) + 1)
 
     elif data == "search":
         await q.message.reply_text(
@@ -498,8 +619,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         district = context.user_data.pop("search_district", row["district"])
         with db() as c:
             donors = c.execute(
-                "SELECT name, username, phone, district, blood_group, "
-                "last_donation FROM users WHERE district=? "
+                "SELECT * FROM users WHERE district=? "
                 "AND blood_group=? AND is_donor=1 LIMIT 20",
                 (district, group)).fetchall()
         if not donors:
@@ -597,13 +717,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         with db() as c:
             if group:
                 donors = c.execute(
-                    "SELECT name, username, phone, district, blood_group, "
-                    "last_donation FROM users WHERE is_donor=1 AND blood_group=? "
+                    "SELECT * FROM users WHERE is_donor=1 AND blood_group=? "
                     "ORDER BY district LIMIT 30", (group,)).fetchall()
             else:
                 donors = c.execute(
-                    "SELECT name, username, phone, district, blood_group, "
-                    "last_donation FROM users WHERE is_donor=1 "
+                    "SELECT * FROM users WHERE is_donor=1 "
                     "ORDER BY district LIMIT 30").fetchall()
         if not donors:
             text = "এখনো কেউ donor হিসেবে register করেনি। তুমিই প্রথম হও!"
@@ -635,20 +753,33 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• রক্তের জন্য কাউকে টাকা দিও না / নিও না — রক্তদান সম্পূর্ণ ফ্রি।\n"
             "• হাসপাতালে গিয়ে রোগী ও কাগজ যাচাই করে তারপর রক্ত দাও।\n"
             "• অপরিচিত জায়গায় একা যেও না, পরিচিত কাউকে জানিয়ে যাও।\n"
-            "• নিজের phone number শুধু প্রয়োজনে শেয়ার করো।",
+            "• নিজের phone number শুধু প্রয়োজনে শেয়ার করো।\n"
+            "• Donor register-এ যেসব যোগাযোগের তথ্য দেবে (নাম, Gmail, "
+            "WhatsApp, Telegram, ঠিকানা, Facebook) সেগুলো donor list-এ "
+            "রক্ত খোঁজা মানুষেরা দেখতে পাবে — যেটা দিতে চাও না সেটা Skip করো।",
             reply_markup=menu())
 
     elif data == "profile":
+        def _v(k):
+            return _col(row, k) or "দেওয়া হয়নি"
+        wa_link = _wa_link(_col(row, "whatsapp"))
         await q.message.reply_text(
-            f"👤 {row['name']}\n📍 জেলা: {row['district'] or 'select করা হয়নি'}\n"
+            f"👤 {_col(row, 'full_name') or row['name']}\n"
+            f"📍 জেলা: {row['district'] or 'select করা হয়নি'}\n"
             f"🩸 Blood group: {row['blood_group'] or 'দেওয়া হয়নি'}\n"
             f"Donor: {'হ্যাঁ ✅' if row['is_donor'] else 'না'}\n"
-            f"📱 Phone: {row['phone'] or 'দেওয়া হয়নি'}\n"
+            f"📱 Phone: {_v('phone')}\n"
+            f"💬 WhatsApp: {_v('whatsapp')}"
+            + (f" ({wa_link})" if wa_link else "") + "\n"
+            f"✈️ Telegram: {_v('telegram_contact')}\n"
+            f"✉️ Gmail: {_v('gmail')}\n"
+            f"📘 Facebook: {_v('facebook')}\n"
+            f"🏠 ঠিকানা/এলাকা: {_v('address')}\n"
+            f"🕐 কবে free: {_v('availability')}\n"
             f"🗓️ শেষ রক্তদান: {(row['last_donation'] or 'দেওয়া হয়নি')[:10]}\n"
             f"{eligibility(row['last_donation'])[1]}\n"
             f"👥 Invite করেছে: {row['referrals'] or 0} জন",
             reply_markup=menu())
-
     else:
         await show_home(q.message, user.id)
 
