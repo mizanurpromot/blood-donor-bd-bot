@@ -10,7 +10,10 @@ env only — never hard-code it.
 """
 import asyncio
 import glob
+import hashlib
+import hmac
 import io
+import re
 import json
 import os
 import secrets
@@ -54,6 +57,20 @@ AUTO_POST_GROUP = os.environ.get(
 FB_POST_WEBHOOK_URL = os.environ.get("FB_POST_WEBHOOK_URL", "").strip()
 FB_PAGE_ID = os.environ.get("FB_PAGE_ID", "61598242071485").strip()
 FB_PAGE_ACCESS_TOKEN = os.environ.get("FB_PAGE_ACCESS_TOKEN", "").strip()
+# Cross-post automation (see parse_blood_post / on_group_message /
+# /fb-webhook below). TG_GROUP_ID: numeric -100... id or @username of
+# the Telegram group whose member posts get cross-posted; defaults to
+# the auto-post group. Bot must be group admin with privacy mode OFF
+# (BotFather /setprivacy) or Telegram hides ordinary group messages.
+TG_GROUP_ID = os.environ.get("TG_GROUP_ID", "").strip() or AUTO_POST_GROUP
+# Facebook Page webhook: verify token + app secret from Meta app
+# dashboard (env only, never chat). Empty verify token = webhook off.
+FB_WEBHOOK_VERIFY_TOKEN = os.environ.get(
+    "FB_WEBHOOK_VERIFY_TOKEN", "").strip()
+FB_APP_SECRET = os.environ.get("FB_APP_SECRET", "").strip()
+# Marker stamped on every auto-post; inbound posts carrying it (plus
+# the bot link) are our own echoes and are ignored (loop prevention).
+CROSS_POST_MARKER = "🩸 Blood Donor BD"
 
 # All 64 districts of Bangladesh (grouped by division).
 DISTRICTS = [
@@ -157,6 +174,11 @@ def init_db():
             district TEXT, blood_group TEXT, details TEXT, created TEXT,
             emergency INTEGER DEFAULT 0, scope TEXT DEFAULT 'district',
             division TEXT)""")
+        # Cross-post dedupe: hash of the original group/FB post text,
+        # so the same post is never cross-posted twice within 24h.
+        c.execute("""CREATE TABLE IF NOT EXISTS cross_posts(
+            text_hash TEXT PRIMARY KEY, source TEXT, created TEXT,
+            request_id INTEGER)""")
         # Migrate DBs created by older versions (missing columns broke
         # profile / invite / search / all-posts with KeyError).
         for table, cols in (
@@ -331,21 +353,28 @@ def donor_post_text(d):
     _, note = eligibility(_col(d, "last_donation"))
     if note:
         lines.append(note)
-    lines.append(f"Donor খুঁজতে / register করতে: {BOT_URL}")
+    lines.append(f"{CROSS_POST_MARKER} — Donor খুঁজতে / register করতে: "
+                 f"{BOT_URL}")
     lines.append("⚠️ রক্তের জন্য টাকা নয় — হাসপাতালে যাচাই করে নিন।")
     return "\n".join(lines)
 
 
+_SOURCE_LABELS = {"website": "website", "telegram_group": "Telegram Group",
+                  "facebook_page": "Facebook Page", "telegram": "Telegram"}
+
+
 def request_post_text(district, group, details, emergency, contact,
                       source="telegram"):
+    place = (f"📍 {district} জেলা ({division_of(district)} বিভাগ)\n"
+             if district else "")
     return (f"{'🚨 জরুরি! ' if emergency else ''}রক্ত দরকার! "
-            f"({'website' if source == 'website' else 'Telegram'} থেকে)\n"
-            f"📍 {district} জেলা ({division_of(district)} বিভাগ)\n"
+            f"({_SOURCE_LABELS.get(source, 'Telegram')} থেকে)\n"
+            f"{place}"
             f"🩸 Blood group: {group}\n"
             f"বিবরণ: {details}\n"
             f"যোগাযোগ: {contact}\n"
             f"⏰ {REQUEST_EXPIRY_HOURS} ঘণ্টার মধ্যে যোগাযোগ করুন।\n"
-            f"Donor register / খুঁজতে: {BOT_URL}\n"
+            f"{CROSS_POST_MARKER} — Donor register / খুঁজতে: {BOT_URL}\n"
             "⚠️ টাকা লেনদেন করবেন না, হাসপাতালে যাচাই করে রক্ত দিন।")
 
 
@@ -549,7 +578,8 @@ def make_poster(kind, blood_group, district, emergency=False):
         return None
 
 
-async def auto_post(bot, kind, text, photo=None, poster=None):
+async def auto_post(bot, kind, text, photo=None, poster=None,
+                    tg_chats=None, post_fb=True):
     """Post to Telegram channel + group, and FB webhook if configured.
     photo = Telegram file_id or https photo_url; when present the post
     goes as send_photo with the text as caption (Telegram caption cap
@@ -560,7 +590,14 @@ async def auto_post(bot, kind, text, photo=None, poster=None):
     in full right after, so no contact detail is lost). Photo failure
     falls back to a plain text post. Returns number of Telegram
     destinations reached. Never raises — auto-post failure must not
-    break registration/request flow."""
+    break registration/request flow.
+    tg_chats: Telegram destinations (default channel+group; cross-post
+    from the group passes channel only, from Facebook channel+group).
+    post_fb=False skips Facebook (post already came from Facebook).
+    Every auto-post is stamped with CROSS_POST_MARKER + bot link so
+    inbound echoes of our own posts can be recognised and ignored."""
+    if CROSS_POST_MARKER not in text or BOT_URL not in text:
+        text = f"{text}\n{CROSS_POST_MARKER} — {BOT_URL}"
     photo_url = photo if isinstance(photo, str) and \
         photo.startswith("https://") else None
     poster_bytes = None
@@ -570,7 +607,8 @@ async def auto_post(bot, kind, text, photo=None, poster=None):
             poster.get("blood_group"), poster.get("district"),
             bool(poster.get("emergency")))
     sent = 0
-    for chat in (AUTO_POST_CHANNEL, AUTO_POST_GROUP):
+    for chat in (tg_chats if tg_chats is not None
+                 else (AUTO_POST_CHANNEL, AUTO_POST_GROUP)):
         if not chat:
             continue
         try:
@@ -593,18 +631,292 @@ async def auto_post(bot, kind, text, photo=None, poster=None):
             sent += 1
         except Exception as e:  # bot not admin / chat missing etc.
             print(f"auto_post {kind} -> {chat} failed: {e}", flush=True)
-    if FB_POST_WEBHOOK_URL:
+    if post_fb and FB_POST_WEBHOOK_URL:
         try:
             await asyncio.to_thread(_fb_webhook_sync, kind, text, photo_url)
         except Exception as e:
             print(f"auto_post {kind} -> FB webhook failed: {e}", flush=True)
-    if FB_PAGE_ACCESS_TOKEN and FB_PAGE_ID:
+    if post_fb and FB_PAGE_ACCESS_TOKEN and FB_PAGE_ID:
         try:
             ok = await asyncio.to_thread(_fb_page_sync, text, photo_url)
             print(f"auto_post {kind} -> FB Page {'ok' if ok else 'failed'}", flush=True)
         except Exception as e:
             print(f"auto_post {kind} -> FB Page failed: {e}", flush=True)
     return sent
+
+
+# ---------------------------------------------------------------------
+# Cross-post automation: a blood request posted in ONE place (Telegram
+# group member message, or a Facebook Page post via webhook) is parsed,
+# stored as a request record, and auto-posted to the other places.
+# Loop prevention: our own auto-posts carry CROSS_POST_MARKER + BOT_URL
+# and are ignored inbound; bot-authored Telegram messages are ignored.
+# Dedupe: same normalised text hash within 24h is cross-posted once.
+# ---------------------------------------------------------------------
+
+# A+ / AB- / "O positive" / "বি পজিটিভ"-style is NOT matched (Latin
+# letters only, as people normally type the group); emoji forms
+# 🅰️➕ / 🅾️➖ are normalised to A+ / O- before matching.
+_BLOOD_RE = re.compile(
+    r"(?<![A-Za-z])(AB|A|B|O)\s*(?:"
+    r"([+-])|(positive|negative|পজিটিভ|নেগেটিভ)\b)", re.IGNORECASE)
+# Bangladeshi mobile: 01[3-9]xxxxxxxx, optional +880/880, spaces/dashes.
+_PHONE_RE = re.compile(r"(?:\+?880|0)?[\s-]?1[3-9](?:[\s-]?\d){8}\b")
+_EMOJI_BLOOD = {"🅰": "A", "🅱": "B", "🅾": "O", "🆎": "AB",
+                "➕": "+", "➖": "-", "️": ""}
+
+
+def _normalise_blood_emoji(text):
+    for emoji, plain in _EMOJI_BLOOD.items():
+        text = text.replace(emoji, plain)
+    return text
+
+
+def is_own_post(text):
+    """True for echoes of our own auto-posts (marker + bot link)."""
+    text = text or ""
+    return CROSS_POST_MARKER in text and "t.me/blooddonorbd_bot" in text
+
+
+def _text_hash(text):
+    normalised = re.sub(r"\s+", " ", (text or "").strip().lower())
+    return hashlib.sha256(normalised.encode("utf-8")).hexdigest()
+
+
+def parse_blood_post(text):
+    """Parse a free-text blood request. Returns dict or None.
+
+    Qualifies only with a blood-group pattern AND (a phone number OR
+    the রক্ত/blood keyword) — casual chat mentioning a group alone is
+    not turned into a request. District is matched against the 64
+    district names (Bangla + English); unknown district stays None
+    (request still stored/posted, scope = whole country)."""
+    raw = (text or "").strip()
+    if not raw or is_own_post(raw):
+        return None
+    probe = _normalise_blood_emoji(raw)
+    m = _BLOOD_RE.search(probe)
+    if not m:
+        return None
+    sign = m.group(2) or ("+" if m.group(3).lower() in
+                           ("positive", "পজিটিভ") else "-")
+    blood_group = m.group(1).upper() + sign
+    if blood_group not in BLOOD_GROUPS:
+        return None
+    phone = None
+    pm = _PHONE_RE.search(probe)
+    if pm:
+        digits = "".join(ch for ch in pm.group(0) if ch.isdigit())
+        if digits.startswith("880"):
+            digits = "0" + digits[3:]
+        if len(digits) == 11 and digits.startswith("01"):
+            phone = digits
+    if not phone and "রক্ত" not in raw and "blood" not in raw.lower():
+        return None
+    district = next((d for d in DISTRICTS if d in raw), None)
+    if district is None:
+        low = raw.lower()
+        district = next((bn for bn, en in DISTRICT_EN.items()
+                         if en.lower() in low), None)
+    emergency = bool(re.search(r"জরুরি|urgent|emergency", raw,
+                               re.IGNORECASE))
+    return {"blood_group": blood_group, "phone": phone,
+            "district": district, "emergency": emergency,
+            "details": raw[:1000]}
+
+
+def create_cross_request(text, source, contact_name=None,
+                         photo_file_id=None, photo_url=None):
+    """Store a parsed cross-post as a request record (deduped 24h).
+    Returns the request dict, or None when the text does not qualify,
+    is our own post, or was already cross-posted within 24 hours."""
+    parsed = parse_blood_post(text)
+    if parsed is None:
+        return None
+    text_hash = _text_hash(text)
+    now = datetime.now(timezone.utc)
+    district = parsed["district"]
+    division = division_of(district) if district else None
+    scope = "division" if district else "all"
+    with db() as c:
+        seen = c.execute(
+            "SELECT created FROM cross_posts WHERE text_hash=?",
+            (text_hash,)).fetchone()
+        if seen:
+            try:
+                seen_at = datetime.fromisoformat(seen["created"])
+            except ValueError:
+                seen_at = None
+            if seen_at and now - seen_at < timedelta(hours=24):
+                return None  # duplicate within 24h
+        cur = c.execute(
+            "INSERT INTO requests(user_id,district,blood_group,details,"
+            "created,emergency,scope,division,source,contact_name,"
+            "contact_phone,photo_file_id,photo_url) "
+            "VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (district, parsed["blood_group"], parsed["details"],
+             now.isoformat(), int(parsed["emergency"]), scope, division,
+             source, (contact_name or None), parsed["phone"],
+             photo_file_id, photo_url))
+        rid = cur.lastrowid
+        c.execute(
+            "INSERT OR REPLACE INTO cross_posts"
+            "(text_hash,source,created,request_id) VALUES(?,?,?,?)",
+            (text_hash, source, now.isoformat(), rid))
+    return {"id": rid, "source": source, "scope": scope,
+            "division": division, "contact_name": contact_name,
+            "photo_file_id": photo_file_id, "photo_url": photo_url,
+            **parsed}
+
+
+async def _cross_post_request(bot, req, tg_chats, post_fb):
+    """Auto-post a cross-posted request + notify activated donors in
+    scope (division, or whole country when district is unknown)."""
+    contact = req.get("contact_name") or ""
+    if req.get("phone"):
+        contact = (contact + f" 📱 {req['phone']}").strip()
+    if not contact:
+        contact = _SOURCE_LABELS.get(req["source"], req["source"])
+    await auto_post(
+        bot, "blood_request",
+        request_post_text(req["district"], req["blood_group"],
+                          req["details"], req["emergency"], contact,
+                          source=req["source"]),
+        photo=req.get("photo_file_id") or req.get("photo_url"),
+        poster=({"kind": "blood_request",
+                 "blood_group": req["blood_group"],
+                 "district": req["district"],
+                 "emergency": req["emergency"]}
+                if req["district"] else None),
+        tg_chats=tg_chats, post_fb=post_fb)
+    with db() as c:
+        if req["district"]:
+            marks = ",".join("?" * len(DIVISIONS[req["division"]]))
+            targets = c.execute(
+                f"SELECT user_id,district FROM users WHERE district IN "
+                f"({marks}) AND activated=1 AND user_id>0",
+                DIVISIONS[req["division"]]).fetchall()
+        else:
+            targets = c.execute(
+                "SELECT user_id,district FROM users WHERE activated=1 "
+                "AND user_id>0").fetchall()
+    for t in targets:
+        try:
+            await bot.send_message(
+                t["user_id"],
+                f"{'🚨 জরুরি! ' if req['emergency'] else ''}রক্ত দরকার! "
+                f"({_SOURCE_LABELS.get(req['source'], req['source'])} থেকে)\n"
+                + (f"{recipient_label(t['district'], req['district'])}\n"
+                   if req["district"] else "")
+                + f"Blood group: {req['blood_group']}\n"
+                f"বিবরণ: {req['details']}\nযোগাযোগ: {contact}\n"
+                "⚠️ টাকা লেনদেন করো না, হাসপাতালে যাচাই করে রক্ত দাও।")
+        except Exception:
+            pass
+
+
+def _is_cross_post_group(chat):
+    """Message chat is the configured TG_GROUP_ID (id or @username)."""
+    if chat is None or getattr(chat, "type", None) not in (
+            "group", "supergroup"):
+        return False
+    wanted = TG_GROUP_ID.strip()
+    if not wanted:
+        return False
+    if str(getattr(chat, "id", "")) == wanted:
+        return True
+    username = getattr(chat, "username", None)
+    return bool(username) and wanted.lstrip("@").lower() == username.lower()
+
+
+async def handle_group_text(bot, text, contact_name=None,
+                            photo_file_id=None):
+    """Telegram-group cross-post core (testable): parse+store, then
+    auto-post to channel + Facebook Page (not back into the group).
+    Returns the request dict or None (not a blood post / duplicate /
+    own post)."""
+    req = create_cross_request(text, "telegram_group",
+                               contact_name=contact_name,
+                               photo_file_id=photo_file_id)
+    if req is None:
+        return None
+    await _cross_post_request(bot, req, tg_chats=(AUTO_POST_CHANNEL,),
+                              post_fb=True)
+    return req
+
+
+async def on_group_message(update: Update,
+                           context: ContextTypes.DEFAULT_TYPE):
+    """Member message in the Telegram group -> cross-post everywhere.
+    Requires bot admin + privacy mode off, else Telegram only delivers
+    commands/mentions/replies to the bot. Own/bot posts are ignored."""
+    msg = update.effective_message
+    if msg is None or not _is_cross_post_group(update.effective_chat):
+        return
+    sender = update.effective_user
+    if sender is not None and getattr(sender, "is_bot", False):
+        return  # never react to bots (incl. ourselves) — loop guard
+    text = msg.text or msg.caption or ""
+    photos = getattr(msg, "photo", None) or []
+    req = await handle_group_text(
+        context.bot, text,
+        contact_name=(sender.full_name if sender else None),
+        photo_file_id=photos[-1].file_id if photos else None)
+    if req is not None:
+        try:
+            await msg.reply_text(
+                "✅ আপনার রক্তের request-টি Channel ও Facebook Page-এও "
+                "post করা হয়েছে, donor-দের জানানো হয়েছে।\n"
+                f"{CROSS_POST_MARKER} — Donor খুঁজতে/register করতে: "
+                f"{BOT_URL}\n"
+                "⚠️ রক্তের জন্য কখনো টাকা নয়।")
+        except Exception as e:
+            print(f"group cross-post reply failed: {e}", flush=True)
+
+
+def fb_signature_ok(body, header):
+    """X-Hub-Signature-256 check. No FB_APP_SECRET set = check skipped
+    (webhook still gated by the verify token at subscription time)."""
+    if not FB_APP_SECRET:
+        return True
+    if not header or not header.startswith("sha256="):
+        return False
+    expected = hmac.new(FB_APP_SECRET.encode(), body or b"",
+                        hashlib.sha256).hexdigest()
+    return secrets.compare_digest(header[len("sha256="):], expected)
+
+
+async def process_fb_payload(bot, payload):
+    """Facebook Page webhook events -> cross-post to Telegram channel
+    + group (never back to Facebook). Returns requests created.
+    Only new feed posts (verb=add) with a blood pattern qualify;
+    posts carrying our marker are our own echoes and are skipped."""
+    created = 0
+    for entry in (payload or {}).get("entry", []) or []:
+        for change in entry.get("changes", []) or []:
+            if change.get("field") != "feed":
+                continue
+            value = change.get("value", {}) or {}
+            if value.get("verb") not in (None, "add"):
+                continue
+            if value.get("item") not in (None, "post", "status", "photo",
+                                         "video", "share"):
+                continue
+            text = value.get("message") or value.get("story") or ""
+            if not text or is_own_post(text):
+                continue
+            sender = value.get("from", {}) or {}
+            req = create_cross_request(
+                text, "facebook_page",
+                contact_name=sender.get("name"))
+            if req is None:
+                continue
+            await _cross_post_request(
+                bot, req,
+                tg_chats=(AUTO_POST_CHANNEL, AUTO_POST_GROUP),
+                post_fb=False)
+            created += 1
+    return created
 
 
 async def announce_donor(bot, user_id):
@@ -1062,6 +1374,9 @@ async def _finish_request(message, context, user, photo_file_id=None):
 
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Photo sent during the optional photo step (donor/request)."""
+    if update.effective_chat is None or \
+            update.effective_chat.type != "private":
+        return  # group photos handled by on_group_message (caption)
     user = update.effective_user
     row = ensure_user(user)
     awaiting = context.user_data.get("awaiting") or ""
@@ -1116,6 +1431,9 @@ async def ask_reg_field(message, context, index, prefix=""):
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat is None or \
+            update.effective_chat.type != "private":
+        return  # group messages go to on_group_message, not user flows
     user = update.effective_user
     row = ensure_user(user)
     if not row["activated"]:
@@ -2594,6 +2912,39 @@ def _make_api_handlers(app):
             await app.update_queue.put(update)
             self.send_json(200, {"ok": True})
 
+    class FbWebhook(Base):
+        def get(self):
+            # Meta subscription handshake: echo hub.challenge only
+            # when hub.verify_token matches FB_WEBHOOK_VERIFY_TOKEN.
+            params = self.params()
+            if FB_WEBHOOK_VERIFY_TOKEN and \
+                    params.get("hub.mode") == "subscribe" and \
+                    secrets.compare_digest(
+                        params.get("hub.verify_token", ""),
+                        FB_WEBHOOK_VERIFY_TOKEN):
+                self.set_header("Content-Type", "text/plain; charset=utf-8")
+                self.finish(params.get("hub.challenge", ""))
+            else:
+                self.send_json(403, {"ok": False})
+
+        async def post(self):
+            body = self.request.body or b""
+            if len(body) > 262144:
+                return self.send_json(413, {"ok": False})
+            if not fb_signature_ok(
+                    body, self.request.headers.get(
+                        "X-Hub-Signature-256", "")):
+                return self.send_json(403, {"ok": False})
+            try:
+                payload = json.loads(body or b"{}")
+            except (ValueError, UnicodeDecodeError):
+                return self.send_json(400, {"ok": False})
+            try:
+                await process_fb_payload(app.bot, payload)
+            except Exception as e:  # never make Meta retry-storm us
+                print(f"fb webhook processing failed: {e}", flush=True)
+            self.send_json(200, {"ok": True})
+
     class Website(Base):
         def get(self):
             self.set_header("Content-Type", "text/html; charset=utf-8")
@@ -2603,11 +2954,12 @@ def _make_api_handlers(app):
         def get(self):
             self.send_json(200, {"ok": True, "service": "Blood Donor BD",
                                  "website": "/",
-                                 "api": ["/api/donors", "/api/requests"]})
+                                 "api": ["/api/donors", "/api/requests",
+                                         "/fb-webhook"]})
 
     return [("/", Website), ("/health", Health),
             ("/api/donors", Donors), ("/api/requests", Requests),
-            ("/webhook", Webhook)]
+            ("/webhook", Webhook), ("/fb-webhook", FbWebhook)]
 
 
 async def _run_webhook_with_api(app, port, webhook_url):
@@ -2657,6 +3009,11 @@ def main():
                         ("division", "division"), ("news", "news"), ("help", "help")):
         app.add_handler(CommandHandler(_cmd, _command(_data)))
     app.add_handler(CallbackQueryHandler(on_button))
+    # Group cross-post first: member blood posts in TG_GROUP_ID.
+    # (Bot must be admin + privacy mode off to see ordinary messages.)
+    app.add_handler(MessageHandler(
+        filters.ChatType.GROUPS & (filters.TEXT | filters.CAPTION),
+        on_group_message))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     port = os.environ.get("PORT", "").strip()
