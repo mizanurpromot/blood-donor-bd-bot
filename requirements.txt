@@ -1,1 +1,2 @@
 python-telegram-bot[webhooks,job-queue]>=21,<23
+Pillow>=10,<12

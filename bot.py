@@ -9,6 +9,8 @@ when the district has no donor of that group. Token from BOT_TOKEN
 env only — never hard-code it.
 """
 import asyncio
+import glob
+import io
 import json
 import os
 import secrets
@@ -50,6 +52,8 @@ AUTO_POST_GROUP = os.environ.get(
 # auto-post text is POSTed there as JSON {"kind", "text"}. Unset = off.
 # (No Facebook group scraping — posts only flow outward.)
 FB_POST_WEBHOOK_URL = os.environ.get("FB_POST_WEBHOOK_URL", "").strip()
+FB_PAGE_ID = os.environ.get("FB_PAGE_ID", "61598242071485").strip()
+FB_PAGE_ACCESS_TOKEN = os.environ.get("FB_PAGE_ACCESS_TOKEN", "").strip()
 
 # All 64 districts of Bangladesh (grouped by division).
 DISTRICTS = [
@@ -164,13 +168,15 @@ def init_db():
                        "facebook": "TEXT", "upazila": "TEXT", "union_name": "TEXT",
                        "source": "TEXT DEFAULT 'telegram'",
                        "consent": "INTEGER DEFAULT 0",
-                       "announced": "INTEGER DEFAULT 0"}),
+                       "announced": "INTEGER DEFAULT 0",
+                       "photo_file_id": "TEXT", "photo_url": "TEXT"}),
             ("requests", {"emergency": "INTEGER DEFAULT 0",
                           "scope": "TEXT DEFAULT 'district'",
                           "division": "TEXT", "source": "TEXT DEFAULT 'telegram'",
                           "contact_name": "TEXT", "contact_phone": "TEXT",
                           "contact_whatsapp": "TEXT",
-                          "contact_telegram": "TEXT"}),
+                          "contact_telegram": "TEXT",
+                          "photo_file_id": "TEXT", "photo_url": "TEXT"}),
         ):
             have = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
             for col, typ in cols.items():
@@ -240,6 +246,20 @@ def _wa_link(number):
     return f"https://wa.me/{digits}" if len(digits) >= 10 else None
 
 
+def _validate_photo_url(value):
+    """Optional photo link from website/API: https URL only.
+    Returns (ok, cleaned_or_None)."""
+    value = str(value or "").strip()
+    if not value:
+        return True, None
+    if len(value) > 1000 or " " in value:
+        return False, None
+    parsed = urllib.parse.urlparse(value)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False, None
+    return True, value
+
+
 def donor_line(d, group=None):
     name = _col(d, "full_name") or d["name"]
     loc = d['district'] + (f", {_col(d, 'upazila')} উপজেলা"
@@ -270,6 +290,8 @@ def donor_line(d, group=None):
         lines.append(f"   📍 ঠিকানা/এলাকা: {_col(d, 'address')}")
     if _col(d, "availability"):
         lines.append(f"   🕐 কবে free: {_col(d, 'availability')}")
+    if _col(d, "photo_url"):
+        lines.append(f"   🖼️ ছবি: {_col(d, 'photo_url')}")
     _, note = eligibility(_col(d, "last_donation"))
     if note:
         lines.append(f"   {note}")
@@ -327,7 +349,7 @@ def request_post_text(district, group, details, emergency, contact,
             "⚠️ টাকা লেনদেন করবেন না, হাসপাতালে যাচাই করে রক্ত দিন।")
 
 
-def _fb_webhook_sync(kind, text):
+def _fb_webhook_sync(kind, text, photo_url=None):
     """POST the auto-post text to the optional Facebook webhook."""
     url = FB_POST_WEBHOOK_URL
     if not url:
@@ -337,9 +359,10 @@ def _fb_webhook_sync(kind, text):
             or host in ("localhost", "127.0.0.1")):
         print("FB_POST_WEBHOOK_URL must be https; skipped", flush=True)
         return False
-    body = json.dumps({"kind": kind, "text": text,
-                       "source": "blood-donor-bd"},
-                      ensure_ascii=False).encode()
+    payload = {"kind": kind, "text": text, "source": "blood-donor-bd"}
+    if photo_url:
+        payload["photo_url"] = photo_url
+    body = json.dumps(payload, ensure_ascii=False).encode()
     req = urllib.request.Request(
         url, data=body, method="POST",
         headers={"Content-Type": "application/json; charset=utf-8"})
@@ -347,24 +370,240 @@ def _fb_webhook_sync(kind, text):
         return 200 <= resp.status < 300
 
 
-async def auto_post(bot, kind, text):
+def _fb_page_sync(text, photo_url=None):
+    """Post directly to the Facebook Page via Graph API.
+    Token comes only from Render env FB_PAGE_ACCESS_TOKEN (never chat).
+    With an https photo_url, post the photo with the text as caption."""
+    if photo_url:
+        url = f"https://graph.facebook.com/v21.0/{FB_PAGE_ID}/photos"
+        body = urllib.parse.urlencode(
+            {"url": photo_url, "caption": text,
+             "access_token": FB_PAGE_ACCESS_TOKEN}).encode()
+    else:
+        url = f"https://graph.facebook.com/v21.0/{FB_PAGE_ID}/feed"
+        body = urllib.parse.urlencode(
+            {"message": text, "access_token": FB_PAGE_ACCESS_TOKEN}).encode()
+    req = urllib.request.Request(url, data=body, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return 200 <= resp.status < 300
+
+
+
+# English names for poster fallback when no Bengali font is available
+# (e.g. Render's slim image has no Noto Bengali).
+DISTRICT_EN = {
+    "ঢাকা": "Dhaka", "ফরিদপুর": "Faridpur", "গাজীপুর": "Gazipur",
+    "গোপালগঞ্জ": "Gopalganj", "কিশোরগঞ্জ": "Kishoreganj",
+    "মাদারীপুর": "Madaripur", "মানিকগঞ্জ": "Manikganj",
+    "মুন্সীগঞ্জ": "Munshiganj", "নারায়ণগঞ্জ": "Narayanganj",
+    "নরসিংদী": "Narsingdi", "রাজবাড়ী": "Rajbari",
+    "শরীয়তপুর": "Shariatpur", "টাঙ্গাইল": "Tangail",
+    "বান্দরবান": "Bandarban", "ব্রাহ্মণবাড়িয়া": "Brahmanbaria",
+    "চাঁদপুর": "Chandpur", "চট্টগ্রাম": "Chattogram",
+    "কুমিল্লা": "Cumilla", "কক্সবাজার": "Cox's Bazar", "ফেনী": "Feni",
+    "খাগড়াছড়ি": "Khagrachhari", "লক্ষ্মীপুর": "Lakshmipur",
+    "নোয়াখালী": "Noakhali", "রাঙ্গামাটি": "Rangamati",
+    "বাগেরহাট": "Bagerhat", "চুয়াডাঙ্গা": "Chuadanga",
+    "যশোর": "Jashore", "ঝিনাইদহ": "Jhenaidah", "খুলনা": "Khulna",
+    "কুষ্টিয়া": "Kushtia", "মাগুরা": "Magura", "মেহেরপুর": "Meherpur",
+    "নড়াইল": "Narail", "সাতক্ষীরা": "Satkhira", "বগুড়া": "Bogura",
+    "জয়পুরহাট": "Joypurhat", "নওগাঁ": "Naogaon", "নাটোর": "Natore",
+    "চাঁপাইনবাবগঞ্জ": "Chapai Nawabganj", "পাবনা": "Pabna",
+    "রাজশাহী": "Rajshahi", "সিরাজগঞ্জ": "Sirajganj",
+    "বরগুনা": "Barguna", "বরিশাল": "Barishal", "ভোলা": "Bhola",
+    "ঝালকাঠি": "Jhalokati", "পটুয়াখালী": "Patuakhali",
+    "পিরোজপুর": "Pirojpur", "হবিগঞ্জ": "Habiganj",
+    "মৌলভীবাজার": "Moulvibazar", "সুনামগঞ্জ": "Sunamganj",
+    "সিলেট": "Sylhet", "দিনাজপুর": "Dinajpur",
+    "গাইবান্ধা": "Gaibandha", "কুড়িগ্রাম": "Kurigram",
+    "লালমনিরহাট": "Lalmonirhat", "নীলফামারী": "Nilphamari",
+    "পঞ্চগড়": "Panchagarh", "রংপুর": "Rangpur",
+    "ঠাকুরগাঁও": "Thakurgaon", "জামালপুর": "Jamalpur",
+    "ময়মনসিংহ": "Mymensingh", "নেত্রকোণা": "Netrokona",
+    "শেরপুর": "Sherpur",
+}
+DIVISION_EN = {"ঢাকা": "Dhaka", "চট্টগ্রাম": "Chattogram",
+               "খুলনা": "Khulna", "রাজশাহী": "Rajshahi",
+               "বরিশাল": "Barishal", "সিলেট": "Sylhet",
+               "রংপুর": "Rangpur", "ময়মনসিংহ": "Mymensingh"}
+
+_BENGALI_FONT_PATTERNS = [
+    os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                 "fonts", "*.ttf"),
+    "/usr/share/fonts/**/NotoSansBengali-*.ttf",
+    "/usr/share/fonts/**/NotoSerifBengali-*.ttf",
+    "/usr/share/fonts/**/*Bengali*.ttf",
+    "/usr/share/fonts/**/*HindSiliguri*.ttf",
+]
+_LATIN_FONT_PATTERNS = [
+    "/usr/share/fonts/**/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/**/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/**/NotoSans-Bold.ttf",
+    "/usr/share/fonts/**/DejaVuSans.ttf",
+]
+
+
+def _find_font(patterns):
+    for pattern in patterns:
+        hits = sorted(glob.glob(pattern, recursive=True))
+        # Prefer a Bold/Black weight when several are present.
+        for weight in ("Black", "ExtraBold", "Bold", "SemiBold"):
+            for hit in hits:
+                if weight in os.path.basename(hit):
+                    return hit
+        if hits:
+            return hits[0]
+    return None
+
+
+def make_poster(kind, blood_group, district, emergency=False):
+    """Auto-generated poster (JPEG bytes) for auto-posts with no user
+    photo: red design, big blood group, district, bot link, no-money
+    warning. Bengali text when a Bengali font exists (bundled fonts/
+    next to bot.py, or system Noto), English poster otherwise.
+    Returns None on any failure (caller falls back to text post)."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception as e:
+        print(f"poster: Pillow unavailable: {e}", flush=True)
+        return None
+    try:
+        W = H = 1080
+        img = Image.new("RGB", (W, H), (255, 255, 255))
+        d = ImageDraw.Draw(img)
+        for x in range(W):  # red gradient
+            d.line([(x, 0), (x, H)], fill=(int(150 + 85 * x / W), 8, 28))
+        d.ellipse([-320, -340, 330, 310], fill=(255, 255, 255))
+        d.ellipse([760, 700, 1300, 1240], fill=(120, 0, 18))
+        # Blood drop (white) top-left area
+        cx, cy, r = 140, 175, 78
+        d.polygon([(cx, cy - 145), (cx - r + 14, cy + 30),
+                   (cx + r - 18, cy + 40)], fill=(200, 10, 35))
+        d.ellipse([cx - r, cy - r + 20, cx + r, cy + r + 20],
+                  fill=(200, 10, 35))
+        d.ellipse([cx - 38, cy + 18, cx + 2, cy + 78],
+                  fill=(255, 120, 140))
+
+        bengali_font = _find_font(_BENGALI_FONT_PATTERNS)
+        latin_font = _find_font(_LATIN_FONT_PATTERNS)
+
+        def font(size, bengali=False):
+            path = bengali_font if bengali else latin_font
+            if path:
+                return ImageFont.truetype(path, size)
+            try:
+                return ImageFont.load_default(size=size)
+            except TypeError:
+                return ImageFont.load_default()
+
+        def centered(text, y, size, fill=(255, 255, 255), bengali=False,
+                     max_width=960, x_center=None):
+            f = font(size, bengali)
+            while size > 24 and d.textlength(text, font=f) > max_width:
+                size -= 6
+                f = font(size, bengali)
+            w = d.textlength(text, font=f)
+            d.text((((x_center or W / 2) - w / 2), y), text, font=f, fill=fill)
+            return y + size
+
+        division = division_of(district)
+        if bengali_font:
+            title = ("জরুরি রক্ত দরকার!" if emergency else
+                     "রক্ত দরকার!" if kind == "blood_request"
+                     else "নতুন রক্তদাতা!")
+            place = f"{district} জেলা" + \
+                (f" ({division} বিভাগ)" if division else "")
+            sub = ("রক্ত দিতে এগিয়ে আসুন" if kind == "blood_request"
+                   else "রক্তদাতা যোগ দিয়েছেন")
+            warning = "রক্তের জন্য কখনো টাকা নয় — সম্পূর্ণ বিনামূল্যে"
+        else:
+            title = ("URGENT: BLOOD NEEDED!" if emergency else
+                     "BLOOD NEEDED!" if kind == "blood_request"
+                     else "NEW BLOOD DONOR!")
+            place = DISTRICT_EN.get(district, "Bangladesh") + " District" + \
+                (f" ({DIVISION_EN.get(division, '')} Division)"
+                 if division else "")
+            sub = ("Please come forward to donate"
+                   if kind == "blood_request" else "A donor has joined")
+            warning = "Never pay for blood - donation is free"
+
+        centered("Blood Donor BD", 80, 64, x_center=660, max_width=760)
+        y = centered(title, 335, 88, bengali=bool(bengali_font))
+        # Big blood group in a white pill
+        d.rounded_rectangle([290, y + 45, 790, y + 285], 70,
+                            fill=(255, 255, 255))
+        centered(str(blood_group or ""), y + 75, 170, fill=(190, 5, 30))
+        y = y + 330
+        y = centered(place, y, 62, bengali=bool(bengali_font))
+        y = centered(sub, y + 18, 46, fill=(255, 220, 225),
+                     bengali=bool(bengali_font))
+        # Bot link pill
+        d.rounded_rectangle([190, 905, 890, 985], 40, fill=(255, 255, 255))
+        centered("t.me/blooddonorbd_bot", 922, 44, fill=(170, 0, 22))
+        centered(warning, 1005, 40, bengali=bool(bengali_font))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=90)
+        return buf.getvalue()
+    except Exception as e:
+        print(f"poster generation failed: {e}", flush=True)
+        return None
+
+
+async def auto_post(bot, kind, text, photo=None, poster=None):
     """Post to Telegram channel + group, and FB webhook if configured.
-    Returns number of Telegram destinations reached. Never raises —
-    auto-post failure must not break registration/request flow."""
+    photo = Telegram file_id or https photo_url; when present the post
+    goes as send_photo with the text as caption (Telegram caption cap
+    1024 chars). With no photo but poster={kind,blood_group,district,
+    emergency}, an auto-generated poster image is posted instead
+    (Telegram only; FB still gets the text). Caption cap
+    1024 chars; longer text is truncated in the caption and also sent
+    in full right after, so no contact detail is lost). Photo failure
+    falls back to a plain text post. Returns number of Telegram
+    destinations reached. Never raises — auto-post failure must not
+    break registration/request flow."""
+    photo_url = photo if isinstance(photo, str) and \
+        photo.startswith("https://") else None
+    poster_bytes = None
+    if not photo and poster:
+        poster_bytes = await asyncio.to_thread(
+            make_poster, poster.get("kind", kind),
+            poster.get("blood_group"), poster.get("district"),
+            bool(poster.get("emergency")))
     sent = 0
     for chat in (AUTO_POST_CHANNEL, AUTO_POST_GROUP):
         if not chat:
             continue
         try:
-            await bot.send_message(chat, text)
+            if photo or poster_bytes:
+                caption = text if len(text) <= 1024 else text[:1021] + "..."
+                try:
+                    await bot.send_photo(
+                        chat,
+                        photo=photo or io.BytesIO(poster_bytes),
+                        caption=caption)
+                except Exception as e:
+                    print(f"auto_post {kind} photo -> {chat} failed: {e}; "
+                          "falling back to text", flush=True)
+                    await bot.send_message(chat, text)
+                else:
+                    if len(text) > 1024:
+                        await bot.send_message(chat, text)
+            else:
+                await bot.send_message(chat, text)
             sent += 1
         except Exception as e:  # bot not admin / chat missing etc.
             print(f"auto_post {kind} -> {chat} failed: {e}", flush=True)
     if FB_POST_WEBHOOK_URL:
         try:
-            await asyncio.to_thread(_fb_webhook_sync, kind, text)
+            await asyncio.to_thread(_fb_webhook_sync, kind, text, photo_url)
         except Exception as e:
             print(f"auto_post {kind} -> FB webhook failed: {e}", flush=True)
+    if FB_PAGE_ACCESS_TOKEN and FB_PAGE_ID:
+        try:
+            ok = await asyncio.to_thread(_fb_page_sync, text, photo_url)
+            print(f"auto_post {kind} -> FB Page {'ok' if ok else 'failed'}", flush=True)
+        except Exception as e:
+            print(f"auto_post {kind} -> FB Page failed: {e}", flush=True)
     return sent
 
 
@@ -374,7 +613,12 @@ async def announce_donor(bot, user_id):
     row = get_user(user_id)
     if not row or not row["is_donor"] or _col(row, "announced"):
         return 0
-    sent = await auto_post(bot, "new_donor", donor_post_text(row))
+    sent = await auto_post(bot, "new_donor", donor_post_text(row),
+                           photo=_col(row, "photo_file_id")
+                           or _col(row, "photo_url"),
+                           poster={"kind": "new_donor",
+                                   "blood_group": row["blood_group"],
+                                   "district": row["district"]})
     if sent:  # only mark when it actually reached Telegram
         with db() as c:
             c.execute("UPDATE users SET announced=1 WHERE user_id=?",
@@ -715,6 +959,128 @@ def _validate_field(key, text):
     return True, text, ""
 
 
+
+PHOTO_SKIP_WORDS = {"skip", "⏭️ skip", "no", "না", "নাই", "নেই", "skip করো"}
+
+
+async def ask_photo(message, context, kind):
+    """Optional photo step for donor registration / blood request.
+    kind = "donor" | "request". Send a photo, or Skip (button/text)."""
+    context.user_data["awaiting"] = f"photo:{kind}"
+    what = ("তোমার নিজের একটা ছবি" if kind == "donor"
+            else "রোগী/হাসপাতালের কাগজের একটা ছবি")
+    await message.reply_text(
+        f"🖼️ {what} পাঠাতে চাইলে এখন ছবিটা পাঠাও — post-এর সাথে ছবিটা "
+        "যাবে, মানুষ সহজে চিনতে/বিশ্বাস করতে পারবে।\n"
+        "এটা সম্পূর্ণ optional — ছবি না দিতে চাইলে Skip করো।",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("⏭️ Skip (ছবি দেব না)",
+                                 callback_data=f"photo_skip:{kind}")]]))
+
+
+async def _finish_donor_registration(message, context, user_id):
+    context.user_data.pop("awaiting", None)
+    context.user_data.pop("photo_asked", None)
+    if user_id:  # new donor -> channel + group (+ FB) once, with photo
+        await announce_donor(context.bot, user_id)
+    await message.reply_text(
+        "✅ Donor registration সম্পূর্ণ! তোমার জেলায় রক্ত দরকার হলে "
+        "খবর পাবে। Profile থেকে সব তথ্য দেখতে পারো।",
+        reply_markup=menu())
+
+
+async def _finish_request(message, context, user, photo_file_id=None):
+    """Insert the pending blood request, notify scope users, auto-post
+    (with photo when given). Pending fields live in user_data."""
+    context.user_data.pop("awaiting", None)
+    district = context.user_data.pop("request_district", None)
+    group = context.user_data.pop("request_group", None)
+    emergency = context.user_data.pop("request_emergency", 0)
+    scope = context.user_data.pop("request_scope", "division")
+    text = context.user_data.pop("request_details_text", "")
+    if scope not in ("district", "division", "all"):
+        scope = "division"
+    if scope == "district":
+        # Default: own district AND whole own division are notified.
+        scope = "division"
+    if not district or not group:
+        await show_home(message, user.id)
+        return
+    division = division_of(district)
+    text = text[:1000]
+    with db() as c:
+        c.execute(
+            "INSERT INTO requests(user_id, district, blood_group, "
+            "details, created, emergency, scope, division, photo_file_id) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (user.id, district, group, text,
+             datetime.now(timezone.utc).isoformat(), emergency,
+             scope, division, photo_file_id))
+        # Default notify: own district AND whole own division;
+        # scope=all widens to all Bangladesh. One query over
+        # distinct users, so nobody gets a duplicate.
+        if scope == "all":
+            targets = c.execute(
+                "SELECT user_id, district FROM users "
+                "WHERE activated=1 AND user_id!=?",
+                (user.id,)).fetchall()
+        else:
+            marks = ",".join("?" * len(DIVISIONS[division]))
+            targets = c.execute(
+                f"SELECT user_id, district FROM users "
+                f"WHERE district IN ({marks}) "
+                "AND activated=1 AND user_id!=?",
+                (*DIVISIONS[division], user.id)).fetchall()
+    contact = f"@{user.username}" if user.username else user.first_name
+    sent = 0
+    for t in targets:
+        try:
+            await context.bot.send_message(
+                t["user_id"],
+                f"{'🚨 জরুরি! ' if emergency else ''}রক্ত দরকার!\n"
+                f"{recipient_label(t['district'], district)}\n"
+                f"জেলা: {district} ({division} বিভাগ)\n"
+                f"খবর পাঠানো হয়েছে: {scope_label(scope, district)}\n"
+                f"Blood group: {group}\nবিবরণ: {text}\n"
+                f"যোগাযোগ: {contact}\n"
+                f"⏰ {REQUEST_EXPIRY_HOURS} ঘণ্টার মধ্যে যোগাযোগ করো, "
+                "এরপর request-এর মেয়াদ শেষ।\n"
+                "⚠️ টাকা লেনদেন করো না, হাসপাতালে যাচাই করে রক্ত দাও।")
+            sent += 1
+        except Exception:
+            pass
+    await auto_post(context.bot, "blood_request", request_post_text(
+        district, group, text, emergency, contact), photo=photo_file_id,
+        poster={"kind": "blood_request", "blood_group": group,
+                "district": district, "emergency": emergency})
+    await message.reply_text(
+        f"✅ Request পাঠানো হয়েছে {scope_label(scope, district)}-এর "
+        f"{sent} জনকে।\n"
+        f"⏰ {REQUEST_EXPIRY_HOURS} ঘণ্টা পর এই request-এর মেয়াদ শেষ হবে।",
+        reply_markup=menu())
+
+
+async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Photo sent during the optional photo step (donor/request)."""
+    user = update.effective_user
+    row = ensure_user(user)
+    awaiting = context.user_data.get("awaiting") or ""
+    if not row["activated"] or not awaiting.startswith("photo:"):
+        return  # stray photo outside a flow: ignore, as before
+    kind = awaiting.split(":", 1)[1]
+    photos = update.message.photo or []
+    file_id = photos[-1].file_id if photos else None  # largest size
+    if kind == "donor":
+        if file_id:
+            with db() as c:
+                c.execute("UPDATE users SET photo_file_id=? WHERE user_id=?",
+                          (file_id, user.id))
+        await _finish_donor_registration(update.message, context, user.id)
+    elif kind == "request":
+        await _finish_request(update.message, context, user,
+                              photo_file_id=file_id)
+
+
 async def ask_reg_field(message, context, index, prefix=""):
     if index >= len(REG_FIELDS):
         context.user_data.pop("awaiting", None)
@@ -728,12 +1094,11 @@ async def ask_reg_field(message, context, index, prefix=""):
         if _loc_row is not None and not _col(_loc_row, "union_name"):
             await ask_union(message, context, next_step="reg_done")
             return
-        if _uid:  # new donor -> channel + group (+ FB webhook) once
-            await announce_donor(context.bot, _uid)
-        await message.reply_text(
-            "✅ Donor registration সম্পূর্ণ! তোমার জেলায় রক্ত দরকার হলে "
-            "খবর পাবে। Profile থেকে সব তথ্য দেখতে পারো।",
-            reply_markup=menu())
+        if not context.user_data.get("photo_asked"):
+            context.user_data["photo_asked"] = True
+            await ask_photo(message, context, "donor")
+            return
+        await _finish_donor_registration(message, context, _uid)
         return
     key, prompt = REG_FIELDS[index]
     context.user_data["awaiting"] = f"reg:{key}"
@@ -856,70 +1221,35 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             c.execute(f"UPDATE users SET {key}=? WHERE user_id=?",
                       (value, user.id))
         await ask_reg_field(update.message, context, REG_KEYS.index(key) + 1)
+    elif awaiting and awaiting.startswith("photo:"):
+        if text.lower() in PHOTO_SKIP_WORDS:
+            kind = awaiting.split(":", 1)[1]
+            if kind == "donor":
+                await _finish_donor_registration(update.message, context,
+                                                 user.id)
+            elif kind == "request":
+                await _finish_request(update.message, context, user)
+            else:
+                context.user_data.pop("awaiting", None)
+                await show_home(update.message, user.id)
+        else:
+            kind = awaiting.split(":", 1)[1]
+            await update.message.reply_text(
+                "🖼️ ছবি পাঠাতে চাইলে ছবিটা পাঠাও, না হলে Skip করো।",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton(
+                        "⏭️ Skip (ছবি দেব না)",
+                        callback_data=f"photo_skip:{kind}")]]))
     elif awaiting == "request_details":
-        context.user_data.pop("awaiting", None)
-        district = context.user_data.pop("request_district", None)
-        group = context.user_data.pop("request_group", None)
-        emergency = context.user_data.pop("request_emergency", 0)
-        scope = context.user_data.pop("request_scope", "division")
-        if scope not in ("district", "division", "all"):
-            scope = "division"
-        if scope == "district":
-            # Default: own district AND whole own division are notified.
-            scope = "division"
-        if not district or not group:
+        # Stash the request, then optional photo step; _finish_request
+        # (photo / skip) inserts, notifies and auto-posts.
+        context.user_data["request_details_text"] = text[:1000]
+        if not context.user_data.get("request_district") or \
+                not context.user_data.get("request_group"):
+            context.user_data.pop("awaiting", None)
             await show_home(update.message, user.id)
             return
-        division = division_of(district)
-        text = text[:1000]
-        with db() as c:
-            c.execute(
-                "INSERT INTO requests(user_id, district, blood_group, "
-                "details, created, emergency, scope, division) "
-                "VALUES(?,?,?,?,?,?,?,?)",
-                (user.id, district, group, text,
-                 datetime.now(timezone.utc).isoformat(), emergency,
-                 scope, division))
-            # Default notify: own district AND whole own division;
-            # scope=all widens to all Bangladesh. One query over
-            # distinct users, so nobody gets a duplicate.
-            if scope == "all":
-                targets = c.execute(
-                    "SELECT user_id, district FROM users "
-                    "WHERE activated=1 AND user_id!=?",
-                    (user.id,)).fetchall()
-            else:
-                marks = ",".join("?" * len(DIVISIONS[division]))
-                targets = c.execute(
-                    f"SELECT user_id, district FROM users "
-                    f"WHERE district IN ({marks}) "
-                    "AND activated=1 AND user_id!=?",
-                    (*DIVISIONS[division], user.id)).fetchall()
-        contact = f"@{user.username}" if user.username else user.first_name
-        sent = 0
-        for t in targets:
-            try:
-                await context.bot.send_message(
-                    t["user_id"],
-                    f"{'🚨 জরুরি! ' if emergency else ''}রক্ত দরকার!\n"
-                    f"{recipient_label(t['district'], district)}\n"
-                    f"জেলা: {district} ({division} বিভাগ)\n"
-                    f"খবর পাঠানো হয়েছে: {scope_label(scope, district)}\n"
-                    f"Blood group: {group}\nবিবরণ: {text}\n"
-                    f"যোগাযোগ: {contact}\n"
-                    f"⏰ {REQUEST_EXPIRY_HOURS} ঘণ্টার মধ্যে যোগাযোগ করো, "
-                    "এরপর request-এর মেয়াদ শেষ।\n"
-                    "⚠️ টাকা লেনদেন করো না, হাসপাতালে যাচাই করে রক্ত দাও।")
-                sent += 1
-            except Exception:
-                pass
-        await auto_post(context.bot, "blood_request", request_post_text(
-            district, group, text, emergency, contact))
-        await update.message.reply_text(
-            f"✅ Request পাঠানো হয়েছে {scope_label(scope, district)}-এর "
-            f"{sent} জনকে।\n"
-            f"⏰ {REQUEST_EXPIRY_HOURS} ঘণ্টা পর এই request-এর মেয়াদ শেষ হবে।",
-            reply_markup=menu())
+        await ask_photo(update.message, context, "request")
     else:
         await show_home(update.message, user.id)
 
@@ -1070,6 +1400,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "donor":
         context.user_data.pop("location_asked", None)
+        context.user_data.pop("photo_asked", None)
         if not row["district"]:
             await show_home(msg, user.id)
             return
@@ -1090,6 +1421,16 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "(donor খুঁজলে মানুষ যোগাযোগ করতে পারবে), অথবা Skip করো।",
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("⏭️ Skip", callback_data="phone_skip")]]))
+
+    elif data.startswith("photo_skip:"):
+        kind = data.split(":", 1)[1]
+        if kind == "donor":
+            await _finish_donor_registration(msg, context, user.id)
+        elif kind == "request":
+            await _finish_request(msg, context, user)
+        else:
+            context.user_data.pop("awaiting", None)
+            await show_home(msg, user.id)
 
     elif data == "phone_skip":
         context.user_data.pop("awaiting", None)
@@ -1446,6 +1787,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"✈️ Telegram: {_v('telegram_contact')}\n"
             f"✉️ Gmail: {_v('gmail')}\n"
             f"📘 Facebook: {_v('facebook')}\n"
+            f"🖼️ ছবি: {'দেওয়া আছে ✅' if (_col(row, 'photo_file_id') or _col(row, 'photo_url')) else 'দেওয়া হয়নি'}\n"
             f"🏘️ উপজেলা: {_v('upazila')}\n"
             f"🏡 ইউনিয়ন: {_v('union_name')}\n"
             f"🏠 সম্পূর্ণ ঠিকানা: {_v('address')}\n"
@@ -1622,9 +1964,12 @@ def _command(data):
 # POST /api/donors    {consent:true, full_name, district, blood_group,
 #                      address, phone/whatsapp/telegram_contact/gmail/
 #                      facebook, upazila, union_name, availability,
-#                      last_donation}
+#                      last_donation, photo_url (optional, https only)}
 # POST /api/requests  {district, blood_group, details, emergency, scope,
-#                      contact_name, contact_phone, ...}
+#                      contact_name, contact_phone, ...,
+#                      photo_url (optional, https only)}
+# Lists return photo_url (null when none). Telegram photo file_ids are
+# internal only and never exposed via the API.
 # Only donor-consented public fields are exposed; no tokens/IDs of
 # Telegram accounts beyond the public username a donor already shows
 # in the bot donor list.
@@ -1645,6 +1990,7 @@ def _public_donor(d):
         "facebook": _col(d, "facebook"), "address": _col(d, "address"),
         "availability": _col(d, "availability"),
         "last_donation": _col(d, "last_donation"),
+        "photo_url": _col(d, "photo_url"),
         "eligible": ready, "eligibility_note": note,
         "source": _col(d, "source") or "telegram",
     }
@@ -1697,6 +2043,7 @@ def api_list_requests(params):
         "contact_phone": _col(r, "contact_phone"),
         "contact_whatsapp": _col(r, "contact_whatsapp"),
         "contact_telegram": _col(r, "contact_telegram"),
+        "photo_url": _col(r, "photo_url"),
     } for r in rows]}
 
 
@@ -1750,6 +2097,12 @@ def api_create_donor(data):
         if datetime.fromisoformat(last) > datetime.now(timezone.utc):
             return 400, {"ok": False,
                          "error": "last_donation cannot be in the future"}
+    ok_photo, photo_url = _validate_photo_url(data.get("photo_url"))
+    if not ok_photo:
+        return 400, {"ok": False,
+                     "error": "photo_url: must be an https URL"}
+    if photo_url:
+        fields["photo_url"] = photo_url
     upazila = _clean(data.get("upazila"), 100) or None
     union = _clean(data.get("union_name") or data.get("union"), 100) or None
     now = datetime.now(timezone.utc).isoformat()
@@ -1811,6 +2164,10 @@ def api_create_request(data):
         return 400, {"ok": False, "error": "details required"}
     if scope not in ("division", "all"):
         scope = "division"
+    ok_photo, photo_url = _validate_photo_url(data.get("photo_url"))
+    if not ok_photo:
+        return 400, {"ok": False,
+                     "error": "photo_url: must be an https URL"}
     division = division_of(district)
     now = datetime.now(timezone.utc).isoformat()
     phone = _clean(data.get("contact_phone"), 30)
@@ -1828,14 +2185,15 @@ def api_create_request(data):
         cur = c.execute(
             "INSERT INTO requests(user_id,district,blood_group,details,"
             "created,emergency,scope,division,source,contact_name,"
-            "contact_phone,contact_whatsapp,contact_telegram) "
-            "VALUES(0,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "contact_phone,contact_whatsapp,contact_telegram,photo_url) "
+            "VALUES(0,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (district, group, details, now,
              1 if data.get("emergency") else 0, scope, division, "website",
              _clean(data.get("contact_name"), 100) or None,
              _clean(data.get("contact_phone"), 30) or None,
              _clean(data.get("contact_whatsapp"), 30) or None,
-             _clean(data.get("contact_telegram"), 100) or None))
+             _clean(data.get("contact_telegram"), 100) or None,
+             photo_url))
         rid = cur.lastrowid
         if scope == "all":
             targets = c.execute(
@@ -1849,7 +2207,7 @@ def api_create_request(data):
                 DIVISIONS[division]).fetchall()
     return 201, {"ok": True, "id": rid, "district": district,
                  "division": division, "blood_group": group,
-                 "scope": scope, "_targets": [
+                 "scope": scope, "photo_url": photo_url, "_targets": [
                      (t["user_id"], t["district"]) for t in targets]}
 
 
@@ -1861,7 +2219,11 @@ async def _notify_website_request(app, result, data):
     await auto_post(app.bot, "blood_request", request_post_text(
         result["district"], result["blood_group"],
         _clean(data.get("details"), 1000), bool(data.get("emergency")),
-        _contact0, source="website"))
+        _contact0, source="website"), photo=result.get("photo_url"),
+        poster={"kind": "blood_request",
+                "blood_group": result["blood_group"],
+                "district": result["district"],
+                "emergency": bool(data.get("emergency"))})
     contact = (_clean(data.get("contact_name"), 100)
                or _clean(data.get("contact_phone"), 30) or "website")
     if data.get("contact_phone"):
@@ -1899,6 +2261,242 @@ def _rate_ok(ip, bucket, limit, window):
 
 
 WEBHOOK_SECRET = secrets.token_urlsafe(32)
+
+
+def website_html():
+    """Public Bangla website served at GET / by the same Tornado app.
+
+    Same-origin fetch to /api/donors and /api/requests, so website and
+    Telegram bot share one database: a donor/request added anywhere
+    appears everywhere. District/group options come from DISTRICTS /
+    DIVISIONS / BLOOD_GROUPS above (single source of truth).
+    """
+    district_opts = "".join(
+        '<optgroup label="%s বিভাগ">%s</optgroup>' % (
+            div, "".join('<option value="%s">%s</option>' % (d, d)
+                         for d in ds))
+        for div, ds in DIVISIONS.items())
+    group_opts = "".join('<option value="%s">%s</option>' % (g, g)
+                         for g in BLOOD_GROUPS)
+    fb_page = FACEBOOK_PAGE_URL or \
+        "https://www.facebook.com/profile.php?id=61598242071485"
+    fb_group = FACEBOOK_GROUP_URL or \
+        "https://www.facebook.com/groups/2289694528242632"
+    html = """<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blood Donor BD — রক্তদাতা খুঁজুন, রক্ত দিন, জীবন বাঁচান</title>
+<meta name="description" content="সারা বাংলাদেশের ৬৪ জেলায় রক্তদাতা খুঁজুন, donor হিসেবে register করুন, জরুরি রক্তের request দিন। রক্তের জন্য কখনো টাকা নয়।">
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,'Noto Sans Bengali',sans-serif;background:#fff7f7;color:#2b0a0e;line-height:1.55}
+header{background:linear-gradient(135deg,#8f0013,#d90429);color:#fff;padding:28px 16px 22px;text-align:center}
+header h1{margin:0;font-size:clamp(28px,6vw,44px)}header p{margin:6px 0 0;font-size:clamp(15px,3.5vw,19px)}
+nav{position:sticky;top:0;background:#7a0010;display:flex;flex-wrap:wrap;gap:4px;justify-content:center;padding:8px;z-index:5}
+nav a{color:#fff;text-decoration:none;padding:7px 12px;border-radius:20px;font-weight:600;font-size:15px}
+nav a:hover{background:rgba(255,255,255,.18)}
+main{max-width:980px;margin:0 auto;padding:16px}
+.warn{background:#fff;border:2px solid #d90429;border-radius:14px;padding:14px 16px;font-weight:700;text-align:center;margin:6px 0 18px}
+section{background:#fff;border:1px solid #f3c2c9;border-radius:16px;padding:18px;margin:0 0 18px;box-shadow:0 2px 10px rgba(160,0,20,.06)}
+h2{margin:0 0 12px;color:#a30018;font-size:23px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}
+label{display:block;font-weight:600;font-size:14px;margin:0 0 4px}
+input,select,textarea{width:100%;padding:11px;border:1.5px solid #e5a3ad;border-radius:10px;font:inherit;background:#fff}
+textarea{min-height:84px;resize:vertical}
+button{background:#d90429;color:#fff;border:0;border-radius:12px;padding:13px 20px;font:inherit;font-weight:800;cursor:pointer;width:100%}
+button:hover{background:#b00322}button.alt{background:#fff;color:#b00322;border:2px solid #d90429}
+.row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1 1 160px}
+.check{display:flex;gap:9px;align-items:flex-start;font-weight:600;margin:12px 0}
+.check input{width:auto;margin-top:5px;transform:scale(1.25)}
+.msg{margin-top:12px;font-weight:700;display:none;padding:11px;border-radius:10px}
+.msg.ok{display:block;background:#e7f8ec;color:#116b2c}.msg.err{display:block;background:#fde8ea;color:#9c0016}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;margin-top:12px}
+.card{border:1.5px solid #f0b7bf;border-radius:14px;padding:14px;background:#fffafa}
+.card.emg{border-color:#d90429;background:#fff0f2}
+.badge{display:inline-block;background:#d90429;color:#fff;font-weight:800;border-radius:18px;padding:2px 12px;margin-right:6px}
+.badge.soft{background:#ffe1e6;color:#9c0016}
+.card img{width:100%;max-height:190px;object-fit:cover;border-radius:10px;margin-bottom:9px}
+.card h3{margin:6px 0 4px;font-size:18px}.card p{margin:3px 0;font-size:15px;overflow-wrap:anywhere}
+.card a{color:#b00322;font-weight:700}
+.empty{color:#7a4a50;padding:10px 2px}
+.links{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px}
+.links a{display:block;text-align:center;text-decoration:none;background:#d90429;color:#fff;font-weight:800;padding:14px;border-radius:12px}
+.links a.alt{background:#fff;color:#b00322;border:2px solid #d90429}
+footer{text-align:center;padding:22px 14px 34px;color:#7a4a50;font-size:14px}
+small.hint{color:#7a4a50}
+</style>
+</head>
+<body>
+<header>
+<h1>🩸 Blood Donor BD</h1>
+<p>রক্তদাতা খুঁজুন • রক্ত দিন • জীবন বাঁচান — সারা বাংলাদেশ, ৬৪ জেলা</p>
+</header>
+<nav>
+<a href="#search">🔎 Donor খুঁজুন</a><a href="#requests">🚨 রক্ত দরকার</a>
+<a href="#register">❤️ Donor Register</a><a href="#new-request">📝 Request দিন</a>
+<a href="#links">🔗 সব Link</a>
+</nav>
+<main>
+<div class="warn">⚠️ সতর্কবার্তা: রক্তের জন্য কখনো টাকা দেওয়া বা নেওয়া হয় না। কেউ টাকা চাইলে দেবেন না। রক্তদান সম্পূর্ণ স্বেচ্ছায় ও বিনামূল্যে। হাসপাতালে যাচাই করে রক্ত দিন, অজানা জায়গায় একা যাবেন না।</div>
+
+<section id="search">
+<h2>🔎 রক্তদাতা খুঁজুন</h2>
+<div class="grid">
+<div><label for="s-district">জেলা</label><select id="s-district"><option value="">সব জেলা</option>__DISTRICTS__</select></div>
+<div><label for="s-group">Blood group</label><select id="s-group"><option value="">সব group</option>__GROUPS__</select></div>
+</div>
+<div class="row" style="margin-top:12px">
+<button type="button" id="s-btn">খুঁজুন</button>
+<button type="button" class="alt" id="s-all">সব donor দেখুন</button>
+</div>
+<div id="donor-list" class="cards"><p class="empty">Donor list load হচ্ছে…</p></div>
+</section>
+
+<section id="requests">
+<h2>🚨 এখন যাদের রক্ত দরকার</h2>
+<div id="request-list" class="cards"><p class="empty">Request list load হচ্ছে…</p></div>
+</section>
+
+<section id="register">
+<h2>❤️ Donor হিসেবে Register করুন</h2>
+<form id="donor-form">
+<div class="grid">
+<div><label>পুরো নাম *</label><input name="full_name" required minlength="2" autocomplete="name"></div>
+<div><label>জেলা *</label><select name="district" required><option value="">জেলা বেছে নিন</option>__DISTRICTS__</select></div>
+<div><label>Blood group *</label><select name="blood_group" required><option value="">Group বেছে নিন</option>__GROUPS__</select></div>
+<div><label>ফোন নম্বর</label><input name="phone" inputmode="tel" autocomplete="tel" placeholder="01XXXXXXXXX"></div>
+<div><label>WhatsApp নম্বর</label><input name="whatsapp" inputmode="tel" placeholder="01XXXXXXXXX"></div>
+<div><label>Gmail</label><input name="gmail" type="email" autocomplete="email"></div>
+<div><label>Telegram</label><input name="telegram_contact" placeholder="@username বা নম্বর"></div>
+<div><label>Facebook link</label><input name="facebook" inputmode="url" placeholder="https://facebook.com/..."></div>
+<div><label>উপজেলা</label><input name="upazila"></div>
+<div><label>ইউনিয়ন (ঐচ্ছিক)</label><input name="union_name"></div>
+<div><label>কখন free থাকেন</label><input name="availability" placeholder="যেমন: শুক্রবার, সন্ধ্যার পর"></div>
+<div><label>শেষ রক্তদানের তারিখ</label><input name="last_donation" type="date"></div>
+<div><label>ছবির link (ঐচ্ছিক, https)</label><input name="photo_url" inputmode="url" placeholder="https://..."></div>
+</div>
+<div style="margin-top:12px"><label>সম্পূর্ণ ঠিকানা *</label><textarea name="address" required placeholder="বাসা/গ্রাম, এলাকা, উপজেলা, জেলা"></textarea></div>
+<label class="check"><input type="checkbox" name="consent" required><span>আমি রাজি আছি — আমার দেওয়া যোগাযোগের তথ্য রক্ত খোঁজা মানুষের কাছে প্রকাশ্যে দেখানো হবে। *</span></label>
+<button type="submit">Donor Register করুন</button>
+<div class="msg" id="donor-msg"></div>
+</form>
+</section>
+
+<section id="new-request">
+<h2>📝 রক্তের Request দিন</h2>
+<form id="request-form">
+<div class="grid">
+<div><label>জেলা *</label><select name="district" required><option value="">জেলা বেছে নিন</option>__DISTRICTS__</select></div>
+<div><label>Blood group *</label><select name="blood_group" required><option value="">Group বেছে নিন</option>__GROUPS__</select></div>
+<div><label>কার কাছে notification যাবে</label><select name="scope">
+<option value="division">আমার জেলা + পুরো বিভাগ</option>
+<option value="all">সারা বাংলাদেশ</option></select></div>
+<div><label>যোগাযোগের নাম</label><input name="contact_name"></div>
+<div><label>ফোন নম্বর</label><input name="contact_phone" inputmode="tel" placeholder="01XXXXXXXXX"></div>
+<div><label>WhatsApp নম্বর</label><input name="contact_whatsapp" inputmode="tel" placeholder="01XXXXXXXXX"></div>
+<div><label>Telegram</label><input name="contact_telegram" placeholder="@username বা নম্বর"></div>
+<div><label>ছবির link (ঐচ্ছিক, https)</label><input name="photo_url" inputmode="url" placeholder="https://..."></div>
+</div>
+<div style="margin-top:12px"><label>বিবরণ *</label><textarea name="details" required minlength="5" maxlength="1000" placeholder="কয় ব্যাগ, কোন হাসপাতাল, কখন লাগবে, রোগীর অবস্থা…"></textarea></div>
+<label class="check"><input type="checkbox" name="emergency"><span>🚨 এটা জরুরি (emergency)</span></label>
+<button type="submit">Request Post করুন</button>
+<div class="msg" id="request-msg"></div>
+<small class="hint">Request দিলে Telegram Channel/Group-এ auto-post হবে এবং আপনার জেলা ও বিভাগের donor-দের notification যাবে। Request ৪৮ ঘণ্টা থাকে।</small>
+</form>
+</section>
+
+<section id="links">
+<h2>🔗 আমাদের সব জায়গা — যেকোনো একটায় যোগ দিলেই সব পাবেন</h2>
+<div class="links">
+<a href="__BOT__">🤖 Telegram Bot</a>
+<a href="__TG_GROUP__">👥 Telegram Group</a>
+<a href="__TG_CHANNEL__">📢 Telegram Channel</a>
+<a class="alt" href="__FB_PAGE__">📘 Facebook Page</a>
+<a class="alt" href="__FB_GROUP__">👥 Facebook Group</a>
+</div>
+</section>
+</main>
+<footer>Blood Donor BD — রক্তের জন্য কখনো টাকা নয়। নিজের তথ্য নিজে দিন, অন্যের তথ্য অনুমতি ছাড়া দেবেন না।</footer>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const line=(label,val)=>val?`<p><b>${label}:</b> ${esc(val)}</p>`:'';
+function donorCard(d){
+  const contacts=[];
+  if(d.phone)contacts.push(`<a href="tel:${esc(d.phone)}">📱 ${esc(d.phone)}</a>`);
+  if(d.whatsapp_link)contacts.push(`<a href="${esc(d.whatsapp_link)}" target="_blank" rel="noopener">WhatsApp</a>`);
+  if(d.telegram)contacts.push(esc(d.telegram));
+  if(d.gmail)contacts.push(`<a href="mailto:${esc(d.gmail)}">${esc(d.gmail)}</a>`);
+  if(d.facebook)contacts.push(`<a href="${esc(d.facebook)}" target="_blank" rel="noopener">Facebook</a>`);
+  return `<article class="card">${d.photo_url?`<img src="${esc(d.photo_url)}" alt="" loading="lazy">`:''}
+  <span class="badge">${esc(d.blood_group)}</span><span class="badge soft">${esc(d.district)} (${esc(d.division)} বিভাগ)</span>
+  <h3>${esc(d.name||'রক্তদাতা')}</h3>
+  ${line('উপজেলা',[d.upazila,d.union].filter(Boolean).join(', '))}
+  ${line('ঠিকানা',d.address)}${line('কখন free',d.availability)}
+  ${line('শেষ রক্তদান',d.last_donation)}${line('অবস্থা',d.eligibility_note)}
+  <p>${contacts.join(' • ')}</p></article>`;
+}
+function requestCard(r){
+  const contacts=[];
+  if(r.contact_name)contacts.push(esc(r.contact_name));
+  if(r.contact_phone)contacts.push(`<a href="tel:${esc(r.contact_phone)}">📱 ${esc(r.contact_phone)}</a>`);
+  if(r.contact_whatsapp)contacts.push('WhatsApp: '+esc(r.contact_whatsapp));
+  if(r.contact_telegram)contacts.push(esc(r.contact_telegram));
+  return `<article class="card${r.emergency?' emg':''}">${r.photo_url?`<img src="${esc(r.photo_url)}" alt="" loading="lazy">`:''}
+  <span class="badge">${esc(r.blood_group)}</span><span class="badge soft">${esc(r.district)} (${esc(r.division)} বিভাগ)</span>
+  ${r.emergency?'<span class="badge">🚨 জরুরি</span>':''}
+  <p style="margin-top:8px">${esc(r.details)}</p>
+  <p>${contacts.join(' • ')||'যোগাযোগ: Telegram Bot দিয়ে'}</p></article>`;
+}
+async function loadDonors(){
+  const q=new URLSearchParams();
+  if($('s-district').value)q.set('district',$('s-district').value);
+  if($('s-group').value)q.set('blood_group',$('s-group').value);
+  try{
+    const r=await fetch('/api/donors?'+q);const j=await r.json();
+    $('donor-list').innerHTML=j.donors&&j.donors.length?j.donors.map(donorCard).join('')
+      :'<p class="empty">এই খোঁজে এখনো donor নেই। অন্য জেলা/group দিয়ে দেখুন, অথবা নিজে register করুন।</p>';
+  }catch(e){$('donor-list').innerHTML='<p class="empty">Donor list load হয়নি, আবার চেষ্টা করুন।</p>';}
+}
+async function loadRequests(){
+  try{
+    const r=await fetch('/api/requests');const j=await r.json();
+    $('request-list').innerHTML=j.requests&&j.requests.length?j.requests.map(requestCard).join('')
+      :'<p class="empty">এখন কোনো সক্রিয় রক্তের request নেই।</p>';
+  }catch(e){$('request-list').innerHTML='<p class="empty">Request list load হয়নি, আবার চেষ্টা করুন।</p>';}
+}
+function showMsg(id,ok,text){const m=$(id);m.className='msg '+(ok?'ok':'err');m.textContent=text;}
+async function submitForm(formId,url,msgId,okText,after){
+  const form=$(formId);const data={};
+  new FormData(form).forEach((v,k)=>{if(String(v).trim()!=='')data[k]=String(v).trim();});
+  if(form.elements.consent)data.consent=form.elements.consent.checked===true;
+  if(form.elements.emergency)data.emergency=form.elements.emergency.checked===true;
+  try{
+    const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+    const j=await r.json().catch(()=>({}));
+    if(r.ok&&j.ok){showMsg(msgId,true,okText);form.reset();after&&after();}
+    else showMsg(msgId,false,'হয়নি: '+(j.error||'আবার চেষ্টা করুন'));
+  }catch(e){showMsg(msgId,false,'Server-এ পৌঁছানো যায়নি, আবার চেষ্টা করুন।');}
+}
+$('s-btn').addEventListener('click',loadDonors);
+$('s-all').addEventListener('click',()=>{$('s-district').value='';$('s-group').value='';loadDonors();});
+$('donor-form').addEventListener('submit',e=>{e.preventDefault();
+  submitForm('donor-form','/api/donors','donor-msg','✅ Register হয়ে গেছে! আপনার তথ্য এখন donor list আর Telegram-এ দেখা যাবে।',loadDonors);});
+$('request-form').addEventListener('submit',e=>{e.preventDefault();
+  submitForm('request-form','/api/requests','request-msg','✅ Request post হয়ে গেছে! Telegram-এ auto-post হয়েছে, donor-দের notification গেছে।',loadRequests);});
+loadDonors();loadRequests();
+setInterval(()=>{loadDonors();loadRequests();},60000);
+</script>
+</body>
+</html>"""
+    return (html.replace("__DISTRICTS__", district_opts)
+                .replace("__GROUPS__", group_opts)
+                .replace("__BOT__", BOT_URL)
+                .replace("__TG_GROUP__", GROUP_URL)
+                .replace("__TG_CHANNEL__", CHANNEL_URL)
+                .replace("__FB_PAGE__", fb_page)
+                .replace("__FB_GROUP__", fb_group))
 
 
 def _make_api_handlers(app):
@@ -1996,13 +2594,20 @@ def _make_api_handlers(app):
             await app.update_queue.put(update)
             self.send_json(200, {"ok": True})
 
+    class Website(Base):
+        def get(self):
+            self.set_header("Content-Type", "text/html; charset=utf-8")
+            self.finish(website_html())
+
     class Health(Base):
         def get(self):
             self.send_json(200, {"ok": True, "service": "Blood Donor BD",
+                                 "website": "/",
                                  "api": ["/api/donors", "/api/requests"]})
 
-    return [("/", Health), ("/api/donors", Donors),
-            ("/api/requests", Requests), ("/webhook", Webhook)]
+    return [("/", Website), ("/health", Health),
+            ("/api/donors", Donors), ("/api/requests", Requests),
+            ("/webhook", Webhook)]
 
 
 async def _run_webhook_with_api(app, port, webhook_url):
@@ -2052,6 +2657,7 @@ def main():
                         ("division", "division"), ("news", "news"), ("help", "help")):
         app.add_handler(CommandHandler(_cmd, _command(_data)))
     app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     port = os.environ.get("PORT", "").strip()
     webhook_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
