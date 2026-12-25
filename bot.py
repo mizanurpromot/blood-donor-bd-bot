@@ -121,6 +121,13 @@ def init_db():
         c.execute("""CREATE TABLE IF NOT EXISTS news(
             link TEXT PRIMARY KEY, title TEXT, published TEXT,
             fetched TEXT)""")
+        # Scoped cache: same link may belong to district/division/all.
+        c.execute("""CREATE TABLE IF NOT EXISTS news_items(
+            link TEXT, scope TEXT, title TEXT, published TEXT,
+            fetched TEXT, PRIMARY KEY(link, scope))""")
+        c.execute("""INSERT OR IGNORE INTO news_items
+            (link,scope,title,published,fetched)
+            SELECT link,'all',title,published,fetched FROM news""")
         c.execute("""CREATE TABLE IF NOT EXISTS requests(
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
             district TEXT, blood_group TEXT, details TEXT, created TEXT,
@@ -755,7 +762,39 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "menu":
         await show_home(q.message, user.id)
     elif data == "news":
-        await show_news(q.message)
+        await show_news_menu(q.message, row)
+    elif data.startswith("news:"):
+        kind = data.split(":", 1)[1]
+        if kind == "all":
+            await show_news(q.message, "all", None, row)
+        elif kind == "my_district":
+            if row["district"]:
+                await show_news(q.message, "district", row["district"], row)
+            else:
+                await q.message.reply_text(
+                    "আগে তোমার জেলা select করো, অথবা জেলা বেছে নাও:",
+                    reply_markup=news_scope_markup(row))
+        elif kind == "my_division":
+            if row["district"]:
+                await show_news(q.message, "division",
+                                division_of(row["district"]), row)
+            else:
+                await q.message.reply_text(
+                    "আগে তোমার জেলা select করো, অথবা বিভাগ বেছে নাও:",
+                    reply_markup=news_scope_markup(row))
+        elif kind == "choose":
+            await q.message.reply_text(
+                "📰 কোন বিভাগের News দেখবে? বিভাগ select করো, "
+                "তারপর জেলা বেছে নিতে পারবে:",
+                reply_markup=division_select_markup("news"))
+        elif kind.startswith("division:"):
+            division = _division_from_idx(kind.split(":", 1)[1])
+            if division:
+                await show_news(q.message, "division", division, row)
+            else:
+                await show_news_menu(q.message, row)
+        else:
+            await show_news_menu(q.message, row)
 
     elif data.startswith("dpage:"):
         parts = data.split(":")
@@ -790,6 +829,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif mode == "request":
             context.user_data["request_district"] = district
             await ask_request_scope(q.message, context)
+        elif mode == "news":
+            await show_news(q.message, "district", district, row)
         else:
             await show_home(q.message, user.id)
 
@@ -800,7 +841,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("divlist:"):
         mode = data.split(":", 1)[1]
-        if mode not in ("own", "change", "search", "request"):
+        if mode not in ("own", "change", "search", "request", "news"):
             await show_home(q.message, user.id); return
         await q.message.reply_text(
             "বিভাগ select করো:", reply_markup=division_select_markup(mode))
@@ -809,8 +850,13 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts = data.split(":")
         division = _division_from_idx(parts[2]) if len(parts) == 3 else None
         if not division or parts[1] not in ("own", "change", "search",
-                                            "request"):
+                                            "request", "news"):
             await show_home(q.message, user.id); return
+        if parts[1] == "news":
+            await q.message.reply_text(
+                f"🗺️ {division} বিভাগের News, নাকি নির্দিষ্ট জেলার?",
+                reply_markup=news_division_markup(division))
+            return
         await q.message.reply_text(
             f"🗺️ {division} বিভাগ — জেলা select করো:",
             reply_markup=district_in_division_markup(parts[1], division))
@@ -1226,10 +1272,25 @@ NEWS_QUERIES = ["Bangladesh blood donation", "রক্তদান বাংল
                 "blood donor Bangladesh", "রক্তদাতা বাংলাদেশ"]
 
 
-def _fetch_news_sync():
+def _news_queries(scope, name):
+    if scope == "district" and name:
+        return [f"{name} রক্তদান", f"{name} blood donation",
+                f"{name} রক্তদাতা"]
+    if scope == "division" and name:
+        return [f"{name} বিভাগ রক্তদান", f"{name} division blood donation",
+                f"{name} রক্তদাতা"]
+    return NEWS_QUERIES
+
+
+def _news_tag(scope, name):
+    return "all" if scope == "all" or not name else f"{scope}:{name}"
+
+
+def _fetch_news_sync(scope="all", name=None):
     """Google News RSS: title + link + date only, no personal data."""
+    tag = _news_tag(scope, name)
     added = 0
-    for query in NEWS_QUERIES:
+    for query in _news_queries(scope, name):
         url = ("https://news.google.com/rss/search?q=" +
                urllib.parse.quote(query) + "&hl=bn&gl=BD&ceid=BD:bn")
         try:
@@ -1251,37 +1312,83 @@ def _fetch_news_sync():
                 except Exception:
                     published = datetime.now(timezone.utc).isoformat()
                 cur = c.execute(
-                    "INSERT OR IGNORE INTO news(link,title,published,fetched)"
-                    " VALUES(?,?,?,?)",
-                    (link, title[:300], published,
+                    "INSERT OR IGNORE INTO news_items"
+                    "(link,scope,title,published,fetched) VALUES(?,?,?,?,?)",
+                    (link, tag, title[:300], published,
                      datetime.now(timezone.utc).isoformat()))
                 added += cur.rowcount
     return added
 
 
-async def refresh_news(context=None):
-    return await asyncio.to_thread(_fetch_news_sync)
+async def refresh_news(context=None, scope="all", name=None):
+    return await asyncio.to_thread(_fetch_news_sync, scope, name)
 
 
-async def show_news(message):
+def news_scope_markup(row=None):
+    district = row["district"] if row is not None else None
+    rows = []
+    if district:
+        rows.append([
+            InlineKeyboardButton(f"📍 আমার জেলা ({district})",
+                                 callback_data="news:my_district"),
+            InlineKeyboardButton(
+                f"🗺️ আমার বিভাগ ({division_of(district)})",
+                callback_data="news:my_division")])
+    rows.append([
+        InlineKeyboardButton("🌍 সারা দেশ", callback_data="news:all"),
+        InlineKeyboardButton("🔎 জেলা বেছে নাও", callback_data="news:choose")])
+    return InlineKeyboardMarkup(rows + menu().inline_keyboard)
+
+
+def news_division_markup(division):
+    rows = [[InlineKeyboardButton(
+        f"🗺️ পুরো {division} বিভাগের News",
+        callback_data=f"news:division:{DIVISION_NAMES.index(division)}")]]
+    chunk = DIVISIONS[division]
+    for i in range(0, len(chunk), 3):
+        rows.append([InlineKeyboardButton(
+            name, callback_data=f"dpick:news:{DISTRICTS.index(name)}")
+            for name in chunk[i:i + 3]])
+    rows.append([InlineKeyboardButton("⬅️ অন্য বিভাগ",
+                                      callback_data="divlist:news")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def show_news_menu(message, row=None):
+    await message.reply_text(
+        "📰 রক্তদান News — কোন এলাকার খবর দেখবে?\n"
+        "নিজের জেলা/বিভাগ, সারা দেশ, অথবা অন্য জেলা বেছে নাও:",
+        reply_markup=news_scope_markup(row))
+
+
+async def show_news(message, scope="all", name=None, row=None):
     try:
-        await refresh_news()
+        await refresh_news(scope=scope, name=name)
     except Exception:
         pass
+    tag = _news_tag(scope, name)
     with db() as c:
         rows = c.execute(
-            "SELECT * FROM news ORDER BY published DESC LIMIT 10").fetchall()
+            "SELECT * FROM news_items WHERE scope=? "
+            "ORDER BY published DESC LIMIT 10", (tag,)).fetchall()
+    if scope == "district":
+        label = f"{name} জেলার রক্তদান News"
+    elif scope == "division":
+        label = f"{name} বিভাগের রক্তদান News"
+    else:
+        label = "সারা দেশের রক্তদান News"
     if not rows:
         await message.reply_text(
-            "📰 এখন কোনো রক্তদান News পাওয়া যায়নি। পরে আবার চেষ্টা করো।",
-            reply_markup=menu())
+            f"📰 {label} এখন পাওয়া যায়নি।\n"
+            "সারা দেশের News দেখো, অথবা পরে আবার চেষ্টা করো।",
+            reply_markup=news_scope_markup(row))
         return
-    lines = ["📰 রক্তদান News (সর্বশেষ)\n"]
+    lines = [f"📰 {label} (সর্বশেষ)\n"]
     for i, r in enumerate(rows, 1):
         lines.append(f"{i}. {r['title']}\n   {(r['published'] or '')[:10]}"
                      f"\n   {r['link']}")
-    await reply_long(message, "\n\n".join(lines), reply_markup=menu())
-
+    await reply_long(message, "\n\n".join(lines),
+                     reply_markup=news_scope_markup(row))
 
 
 class _FakeQuery:
