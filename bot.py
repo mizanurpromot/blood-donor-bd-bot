@@ -11,6 +11,7 @@ env only — never hard-code it.
 import asyncio
 import json
 import os
+import secrets
 import time
 import sqlite3
 import urllib.parse
@@ -32,6 +33,14 @@ ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").split(",")
 DB_PATH = os.environ.get("DATABASE_PATH", "bot.db")
 DEFAULT_JOIN_LINKS = ("Blood Donor BD Group|https://t.me/blooddonorbdgroup,"
                       "Blood Donor BD Channel|https://t.me/blooddonorbdchannel")
+GROUP_URL = "https://t.me/blooddonorbdgroup"
+CHANNEL_URL = "https://t.me/blooddonorbdchannel"
+BOT_URL = "https://t.me/blooddonorbd_bot"
+# Set these env vars when the public website / Facebook page go live;
+# empty = button hidden (no dead placeholder links shown to users).
+WEBSITE_URL = os.environ.get("WEBSITE_URL", "").strip()
+FACEBOOK_PAGE_URL = os.environ.get("FACEBOOK_PAGE_URL", "").strip()
+FACEBOOK_GROUP_URL = os.environ.get("FACEBOOK_GROUP_URL", "").strip()
 
 # All 64 districts of Bangladesh (grouped by division).
 DISTRICTS = [
@@ -288,7 +297,12 @@ def menu():
         [InlineKeyboardButton("🗺️ বিভাগ অনুযায়ী", callback_data="division"),
          InlineKeyboardButton("📰 রক্তদান News", callback_data="news")],
         [InlineKeyboardButton("ℹ️ সাহায্য / নিয়ম", callback_data="help")],
-    ])
+        [InlineKeyboardButton("👥 Telegram Group", url=GROUP_URL),
+         InlineKeyboardButton("📢 Telegram Channel", url=CHANNEL_URL)],
+    ] + ([[InlineKeyboardButton("🌐 Website", url=WEBSITE_URL)]]
+         if WEBSITE_URL else [])
+      + ([[InlineKeyboardButton("📘 Facebook Page", url=FACEBOOK_PAGE_URL)]]
+         if FACEBOOK_PAGE_URL else []))
 
 
 REPLY_LABELS = {
@@ -563,12 +577,18 @@ def _validate_field(key, text):
         return True, value, ""
     if key == "facebook":
         value = text
-        if "facebook.com" not in value and "fb.com" not in value:
-            if value.startswith("http") or " " in value or len(value) < 3:
+        if " " in value or len(value) < 3:
+            return False, None, "Facebook profile link দাও, অথবা Skip করো।"
+        if "://" in value or value.startswith(("www.", "facebook.", "fb.")):
+            host = urllib.parse.urlparse(
+                value if "://" in value else "https://" + value).hostname or ""
+            if not (host == "facebook.com" or host.endswith(".facebook.com")
+                    or host == "fb.com" or host.endswith(".fb.com")):
                 return False, None, "Facebook profile link দাও, অথবা Skip করো।"
+            if "://" not in value:
+                value = "https://" + value
+        else:
             value = f"https://www.facebook.com/{value.lstrip('@')}"
-        elif not value.startswith("http"):
-            value = "https://" + value
         return True, value, ""
     if key == "address" and len(text) < 5:
         return False, None, ("সম্পূর্ণ ঠিকানা লিখে পাঠাও (বাধ্যতামূলক)। "
@@ -679,7 +699,14 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 break
             except ValueError:
                 continue
-        if value:
+        if value and datetime.fromisoformat(value) > datetime.now(timezone.utc):
+            await update.message.reply_text(
+                "ভবিষ্যতের তারিখ দেওয়া যাবে না। শেষ রক্তদানের আসল তারিখ "
+                "লিখে পাঠাও, অথবা Skip করো।",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("⏭️ Skip", callback_data="donation_skip")]]))
+            context.user_data["awaiting"] = "last_donation"
+        elif value:
             with db() as c:
                 c.execute("UPDATE users SET last_donation=? WHERE user_id=?",
                           (value, user.id))
@@ -726,6 +753,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show_home(update.message, user.id)
             return
         division = division_of(district)
+        text = text[:1000]
         with db() as c:
             c.execute(
                 "INSERT INTO requests(user_id, district, blood_group, "
@@ -1334,6 +1362,18 @@ def _news_tag(scope, name):
 def _fetch_news_sync(scope="all", name=None):
     """Google News RSS: title + link + date only, no personal data."""
     tag = _news_tag(scope, name)
+    with db() as c:  # cache: don't hammer Google News on every tap
+        row = c.execute("SELECT MAX(fetched) f FROM news_items WHERE scope=?",
+                        (tag,)).fetchone()
+        c.execute("DELETE FROM news_items WHERE published < ?",
+                  ((datetime.now(timezone.utc) - timedelta(days=90)).isoformat(),))
+    if row and row["f"]:
+        try:
+            if datetime.now(timezone.utc) - datetime.fromisoformat(row["f"]) \
+                    < timedelta(minutes=30):
+                return 0
+        except ValueError:
+            pass
     added = 0
     for query in _news_queries(scope, name):
         url = ("https://news.google.com/rss/search?q=" +
@@ -1587,6 +1627,9 @@ def api_create_donor(data):
                 tzinfo=timezone.utc).isoformat()
         except ValueError:
             return 400, {"ok": False, "error": "last_donation: use YYYY-MM-DD"}
+        if datetime.fromisoformat(last) > datetime.now(timezone.utc):
+            return 400, {"ok": False,
+                         "error": "last_donation cannot be in the future"}
     upazila = _clean(data.get("upazila"), 100) or None
     union = _clean(data.get("union_name") or data.get("union"), 100) or None
     now = datetime.now(timezone.utc).isoformat()
@@ -1599,6 +1642,12 @@ def api_create_donor(data):
         if row is None and fields.get("gmail"):
             row = c.execute("SELECT user_id FROM users WHERE gmail=?",
                             (fields["gmail"],)).fetchone()
+        if row is not None and row["user_id"] > 0:
+            # A Telegram-registered donor cannot be overwritten from the
+            # public website API by anyone who knows their phone/gmail.
+            return 409, {"ok": False, "error":
+                         "this phone/gmail is already registered via "
+                         "Telegram; update it in the bot"}
         if row is not None:
             uid = row["user_id"]
             c.execute(
@@ -1644,7 +1693,18 @@ def api_create_request(data):
         scope = "division"
     division = division_of(district)
     now = datetime.now(timezone.utc).isoformat()
+    phone = _clean(data.get("contact_phone"), 30)
     with db() as c:
+        if phone:  # same phone + same details within 6h = duplicate spam
+            dup = c.execute(
+                "SELECT id FROM requests WHERE contact_phone=? AND "
+                "details=? AND created>=?",
+                (phone, details,
+                 (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat())
+            ).fetchone()
+            if dup:
+                return 409, {"ok": False,
+                             "error": "duplicate request already posted"}
         cur = c.execute(
             "INSERT INTO requests(user_id,district,blood_group,details,"
             "created,emergency,scope,division,source,contact_name,"
@@ -1694,6 +1754,25 @@ async def _notify_website_request(app, result, data):
             pass
 
 
+_RATE = {}  # ip -> [timestamps]; simple in-memory anti-spam
+
+
+def _rate_ok(ip, bucket, limit, window):
+    now = time.time()
+    hits = [t for t in _RATE.get((ip, bucket), []) if now - t < window]
+    if len(hits) >= limit:
+        _RATE[(ip, bucket)] = hits
+        return False
+    hits.append(now)
+    _RATE[(ip, bucket)] = hits
+    if len(_RATE) > 5000:
+        _RATE.clear()
+    return True
+
+
+WEBHOOK_SECRET = secrets.token_urlsafe(32)
+
+
 def _make_api_handlers(app):
     """Tornado handlers (tornado ships with PTB[webhooks])."""
     import tornado.web
@@ -1717,17 +1796,32 @@ def _make_api_handlers(app):
                     self.request.query_arguments.items()}
 
         def body_json(self):
+            if len(self.request.body or b"") > 65536:
+                return "too_large"
             try:
                 return json.loads(self.request.body or b"{}")
             except (ValueError, UnicodeDecodeError):
                 return None
 
+        def limited(self, bucket, limit, window):
+            if _rate_ok(self.request.remote_ip or "?", bucket, limit, window):
+                return False
+            self.send_json(429, {"ok": False,
+                                 "error": "too many requests, try later"})
+            return True
+
     class Donors(Base):
         def get(self):
+            if self.limited("get", 120, 60):
+                return
             self.send_json(200, api_list_donors(self.params()))
 
         def post(self):
+            if self.limited("donor_post", 5, 3600):
+                return
             data = self.body_json()
+            if data == "too_large":
+                return self.send_json(413, {"ok": False, "error": "too large"})
             if data is None:
                 return self.send_json(400, {"ok": False,
                                             "error": "invalid JSON"})
@@ -1736,10 +1830,16 @@ def _make_api_handlers(app):
 
     class Requests(Base):
         def get(self):
+            if self.limited("get", 120, 60):
+                return
             self.send_json(200, api_list_requests(self.params()))
 
         async def post(self):
+            if self.limited("request_post", 3, 3600):
+                return
             data = self.body_json()
+            if data == "too_large":
+                return self.send_json(413, {"ok": False, "error": "too large"})
             if data is None:
                 return self.send_json(400, {"ok": False,
                                             "error": "invalid JSON"})
@@ -1751,6 +1851,12 @@ def _make_api_handlers(app):
 
     class Webhook(Base):
         async def post(self):
+            # Only Telegram knows the secret set in set_webhook; without
+            # it anyone could forge updates impersonating any user.
+            if not secrets.compare_digest(
+                    self.request.headers.get(
+                        "X-Telegram-Bot-Api-Secret-Token", ""), WEBHOOK_SECRET):
+                return self.send_json(403, {"ok": False})
             try:
                 update = Update.de_json(
                     json.loads(self.request.body or b"{}"), app.bot)
@@ -1772,7 +1878,8 @@ async def _run_webhook_with_api(app, port, webhook_url):
     import tornado.web
     await app.initialize()          # runs post_init (commands + news job)
     await app.start()               # processes update_queue
-    await app.bot.set_webhook(url=webhook_url.rstrip("/") + "/webhook")
+    await app.bot.set_webhook(url=webhook_url.rstrip("/") + "/webhook",
+                              secret_token=WEBHOOK_SECRET)
     server = tornado.web.Application(_make_api_handlers(app))
     server.listen(port, address="0.0.0.0")
     print(f"Startup: webhook+API listening port={port}", flush=True)
