@@ -11,7 +11,8 @@ import sys
 import traceback
 from datetime import datetime, timedelta, timezone
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup,
+                      KeyboardButton, ReplyKeyboardMarkup, Update)
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
@@ -19,8 +20,8 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").split(",")
              if x.strip().isdigit()}
 DB_PATH = os.environ.get("DATABASE_PATH", "bot.db")
-DEFAULT_JOIN_LINKS = ("Chakri Quiz bot|https://t.me/chakriquizbd_bot,"
-                      "Socinvo Promo bot|https://t.me/socinvopromo_bot")
+DEFAULT_JOIN_LINKS = ("Blood Donor BD Group|https://t.me/blooddonorbdgroup,"
+                      "Blood Donor BD Channel|https://t.me/blooddonorbdchannel")
 
 # All 64 districts of Bangladesh (grouped by division).
 DISTRICTS = [
@@ -67,10 +68,23 @@ def init_db():
             user_id INTEGER PRIMARY KEY, name TEXT, username TEXT,
             district TEXT, blood_group TEXT, phone TEXT,
             is_donor INTEGER DEFAULT 0, activated INTEGER DEFAULT 0,
-            created TEXT)""")
+            created TEXT, last_donation TEXT, referred_by INTEGER,
+            referrals INTEGER DEFAULT 0)""")
         c.execute("""CREATE TABLE IF NOT EXISTS requests(
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
-            district TEXT, blood_group TEXT, details TEXT, created TEXT)""")
+            district TEXT, blood_group TEXT, details TEXT, created TEXT,
+            emergency INTEGER DEFAULT 0)""")
+        # Migrate DBs created by older versions (missing columns broke
+        # profile / invite / search / all-posts with KeyError).
+        for table, cols in (
+            ("users", {"last_donation": "TEXT", "referred_by": "INTEGER",
+                       "referrals": "INTEGER DEFAULT 0"}),
+            ("requests", {"emergency": "INTEGER DEFAULT 0"}),
+        ):
+            have = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+            for col, typ in cols.items():
+                if col not in have:
+                    c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
 
 
 def ensure_user(user):
@@ -139,7 +153,7 @@ def donor_line(d, group=None):
 
 
 def join_links():
-    raw = os.environ.get("JOIN_LINKS", DEFAULT_JOIN_LINKS)
+    raw = DEFAULT_JOIN_LINKS  # gate: Blood Donor group/channel only
     links = []
     for part in raw.split(","):
         if "|" in part:
@@ -169,6 +183,39 @@ def menu():
          InlineKeyboardButton("👥 বন্ধুদের Invite", callback_data="invite")],
         [InlineKeyboardButton("ℹ️ সাহায্য / নিয়ম", callback_data="help")],
     ])
+
+
+REPLY_LABELS = {
+    "🩸 Donor Register": "donor", "🔎 Donor খুঁজো": "search",
+    "🚨 রক্ত দরকার": "request", "👤 আমার Profile": "profile",
+    "🌍 সব জেলার পোস্ট": "all_posts", "🩸 কে কে রক্ত দিতে চায়": "donors",
+    "📍 জেলা বদলাও": "change_district", "👥 Invite": "invite",
+    "ℹ️ সাহায্য": "help", "🏠 Menu": "menu",
+}
+
+
+def main_keyboard():
+    labels = list(REPLY_LABELS)
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(labels[i]), KeyboardButton(labels[i + 1])]
+         for i in range(0, len(labels), 2)],
+        resize_keyboard=True, is_persistent=True)
+
+
+async def reply_long(message, text, reply_markup=None):
+    """Telegram rejects messages over 4096 chars; send in chunks."""
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        line = line[:3500]
+        if len(cur) + len(line) + 1 > 3500 and cur:
+            chunks.append(cur); cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        chunks.append(cur)
+    for i, chunk in enumerate(chunks):
+        await message.reply_text(
+            chunk, reply_markup=reply_markup if i == len(chunks) - 1 else None)
 
 
 def district_markup(mode, page=0):
@@ -221,7 +268,7 @@ async def show_home(message, user_id):
             "শুধু এই জেলার রক্তের request তুমি পাবে।\n\n"
             f"📊 মোট donor: {donors} জন | User: {users} জন | "
             f"{districts} জেলায় ছড়িয়ে আছে",
-            reply_markup=menu())
+            reply_markup=main_keyboard())
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -254,9 +301,16 @@ async def ask_last_donation(message, context):
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    ensure_user(user)
-    awaiting = context.user_data.get("awaiting")
+    row = ensure_user(user)
+    if not row["activated"]:
+        await show_home(update.message, user.id)
+        return
     text = (update.message.text or "").strip()
+    if text in REPLY_LABELS:
+        context.user_data.pop("awaiting", None)
+        await _dispatch(update, context, REPLY_LABELS[text])
+        return
+    awaiting = context.user_data.get("awaiting")
     if awaiting == "phone":
         digits = "".join(ch for ch in text if ch.isdigit() or ch == "+")
         if len(digits) < 10:
@@ -338,6 +392,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
+    if q.message is None:
+        return
     user = q.from_user
     row = ensure_user(user)
     data = q.data
@@ -359,12 +415,18 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_home(q.message, user.id)
 
     elif data.startswith("dpage:"):
-        _, mode, page = data.split(":")
+        parts = data.split(":")
+        if len(parts) != 3 or not parts[2].lstrip("-").isdigit():
+            await show_home(q.message, user.id); return
+        _, mode, page = parts
         await q.message.reply_text("জেলা select করো:",
                                    reply_markup=district_markup(mode, int(page)))
 
     elif data.startswith("dpick:"):
-        _, mode, idx = data.split(":")
+        parts = data.split(":")
+        if len(parts) != 3 or not parts[2].isdigit() or int(parts[2]) >= len(DISTRICTS):
+            await show_home(q.message, user.id); return
+        _, mode, idx = parts
         district = DISTRICTS[int(idx)]
         if mode in ("own", "change"):
             with db() as c:
@@ -383,6 +445,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.message.reply_text(
                 f"{district} জেলায় কোন blood group দরকার?",
                 reply_markup=group_markup("rgroup"))
+        else:
+            await show_home(q.message, user.id)
 
     elif data == "change_district":
         await q.message.reply_text(
@@ -397,7 +461,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                    reply_markup=group_markup("dgroup"))
 
     elif data.startswith("dgroup:"):
-        group = BLOOD_GROUPS[int(data.split(":")[1])]
+        _i = data.split(":")[1]
+        if not _i.isdigit() or int(_i) >= len(BLOOD_GROUPS):
+            await show_home(q.message, user.id); return
+        group = BLOOD_GROUPS[int(_i)]
         with db() as c:
             c.execute("UPDATE users SET blood_group=?, is_donor=1 "
                       "WHERE user_id=?", (group, user.id))
@@ -424,7 +491,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=district_markup("search"))
 
     elif data.startswith("sgroup:"):
-        group = BLOOD_GROUPS[int(data.split(":")[1])]
+        _i = data.split(":")[1]
+        if not _i.isdigit() or int(_i) >= len(BLOOD_GROUPS):
+            await show_home(q.message, user.id); return
+        group = BLOOD_GROUPS[int(_i)]
         district = context.user_data.pop("search_district", row["district"])
         with db() as c:
             donors = c.execute(
@@ -439,7 +509,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             lines = [f"🩸 {district} — {group} donor ({len(donors)} জন):"]
             lines += [donor_line(d, group) for d in donors]
             text = "\n".join(lines)
-        await q.message.reply_text(text, reply_markup=menu())
+        await reply_long(q.message, text, reply_markup=menu())
 
     elif data == "request":
         if not row["district"]:
@@ -455,6 +525,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]))
 
     elif data == "request_own":
+        if not row["district"]:
+            await show_home(q.message, user.id); return
         context.user_data["request_district"] = row["district"]
         await q.message.reply_text("কোন blood group দরকার?",
                                    reply_markup=group_markup("rgroup"))
@@ -464,7 +536,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "জেলা select করো:", reply_markup=district_markup("request"))
 
     elif data.startswith("rgroup:"):
-        context.user_data["request_group"] = BLOOD_GROUPS[int(data.split(":")[1])]
+        _i = data.split(":")[1]
+        if not _i.isdigit() or int(_i) >= len(BLOOD_GROUPS):
+            await show_home(q.message, user.id); return
+        context.user_data["request_group"] = BLOOD_GROUPS[int(_i)]
         await q.message.reply_text(
             "এটা কি জরুরি (আজই লাগবে)?",
             reply_markup=InlineKeyboardMarkup([
@@ -473,7 +548,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]))
 
     elif data.startswith("emg:"):
-        context.user_data["request_emergency"] = int(data.split(":")[1])
+        if not context.user_data.get("request_district") or not context.user_data.get("request_group"):
+            await show_home(q.message, user.id); return
+        context.user_data["request_emergency"] = 1 if data.split(":")[1] == "1" else 0
         context.user_data["awaiting"] = "request_details"
         await q.message.reply_text(
             "হাসপাতালের নাম, কখন লাগবে, যোগাযোগের number — সব লিখে পাঠাও।\n"
@@ -497,7 +574,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"\n{'🚨 জরুরি ' if p['emergency'] else ''}{p['district']} — {p['blood_group']}\n"
                     f"{p['details']}\n🕐 {when}")
             text = "\n".join(lines)
-        await q.message.reply_text(text, reply_markup=menu())
+        await reply_long(q.message, text, reply_markup=menu())
 
     elif data == "donors":
         rows = [[InlineKeyboardButton("সব group", callback_data="donors_all")]]
@@ -513,7 +590,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if data == "donors_all":
             group = None
         else:
-            group = BLOOD_GROUPS[int(data.split(":")[1])]
+            _i = data.split(":")[1]
+            if not _i.isdigit() or int(_i) >= len(BLOOD_GROUPS):
+                await show_home(q.message, user.id); return
+            group = BLOOD_GROUPS[int(_i)]
         with db() as c:
             if group:
                 donors = c.execute(
@@ -532,7 +612,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             lines = [title]
             lines += [donor_line(d) for d in donors]
             text = "\n".join(lines)
-        await q.message.reply_text(text, reply_markup=menu())
+        await reply_long(q.message, text, reply_markup=menu())
 
     elif data == "invite":
         me = await context.bot.get_me()
@@ -569,13 +649,54 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"👥 Invite করেছে: {row['referrals'] or 0} জন",
             reply_markup=menu())
 
+    else:
+        await show_home(q.message, user.id)
+
+
+class _FakeQuery:
+    """Route reply-keyboard taps / commands through on_button logic."""
+    def __init__(self, data, user, message):
+        self.data, self.from_user, self.message = data, user, message
+    async def answer(self):
+        pass
+
+
+async def _dispatch(update, context, data):
+    ensure_user(update.effective_user)
+    q = _FakeQuery(data, update.effective_user, update.message)
+    await on_button(type("U", (), {"callback_query": q})(), context)
+
+
+def _command(data):
+    async def handler(update, context):
+        await _dispatch(update, context, data)
+    return handler
+
+
+async def post_init(app):
+    await app.bot.set_my_commands([
+        BotCommand("start", "শুরু করো / Menu"),
+        BotCommand("profile", "আমার Profile"),
+        BotCommand("district", "জেলা বদলাও"),
+        BotCommand("donor", "Donor হিসেবে Register"),
+        BotCommand("request", "রক্ত দরকার (Request)"),
+        BotCommand("posts", "সব জেলার পোস্ট"),
+        BotCommand("donors", "কে কে রক্ত দিতে চায়"),
+        BotCommand("help", "সাহায্য / নিয়ম"),
+    ])
+
 
 def main():
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN environment variable is missing or empty")
     init_db()
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start))
+    for _cmd, _data in (("profile", "profile"), ("district", "change_district"),
+                        ("donor", "donor"), ("request", "request"),
+                        ("posts", "all_posts"), ("donors", "donors"),
+                        ("help", "help")):
+        app.add_handler(CommandHandler(_cmd, _command(_data)))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     port = os.environ.get("PORT", "").strip()
