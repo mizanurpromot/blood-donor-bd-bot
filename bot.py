@@ -41,6 +41,15 @@ BOT_URL = "https://t.me/blooddonorbd_bot"
 WEBSITE_URL = os.environ.get("WEBSITE_URL", "").strip()
 FACEBOOK_PAGE_URL = os.environ.get("FACEBOOK_PAGE_URL", "").strip()
 FACEBOOK_GROUP_URL = os.environ.get("FACEBOOK_GROUP_URL", "").strip()
+# Auto-post destinations (bot must be admin in both — it is).
+AUTO_POST_CHANNEL = os.environ.get(
+    "AUTO_POST_CHANNEL", "@blooddonorbdchannel").strip()
+AUTO_POST_GROUP = os.environ.get(
+    "AUTO_POST_GROUP", "@blooddonorbdgroup").strip()
+# Optional: future Facebook Page automation webhook. When set, every
+# auto-post text is POSTed there as JSON {"kind", "text"}. Unset = off.
+# (No Facebook group scraping — posts only flow outward.)
+FB_POST_WEBHOOK_URL = os.environ.get("FB_POST_WEBHOOK_URL", "").strip()
 
 # All 64 districts of Bangladesh (grouped by division).
 DISTRICTS = [
@@ -154,7 +163,8 @@ def init_db():
                        "address": "TEXT", "availability": "TEXT",
                        "facebook": "TEXT", "upazila": "TEXT", "union_name": "TEXT",
                        "source": "TEXT DEFAULT 'telegram'",
-                       "consent": "INTEGER DEFAULT 0"}),
+                       "consent": "INTEGER DEFAULT 0",
+                       "announced": "INTEGER DEFAULT 0"}),
             ("requests", {"emergency": "INTEGER DEFAULT 0",
                           "scope": "TEXT DEFAULT 'district'",
                           "division": "TEXT", "source": "TEXT DEFAULT 'telegram'",
@@ -264,6 +274,113 @@ def donor_line(d, group=None):
     if note:
         lines.append(f"   {note}")
     return "\n".join(lines)
+
+def donor_post_text(d):
+    """Public summary for channel/group: name, group, district and the
+    contact routes the donor consented to show (no full address)."""
+    name = _col(d, "full_name") or d["name"]
+    loc = f"{d['district']} জেলা ({division_of(d['district'])} বিভাগ)"
+    if _col(d, "upazila"):
+        loc += f", {_col(d, 'upazila')} উপজেলা"
+    lines = ["🩸 নতুন রক্তদাতা যোগ দিয়েছেন!",
+             f"👤 {name} — {d['blood_group']}",
+             f"📍 {loc}"]
+    contact = []
+    if d["phone"]:
+        contact.append(f"📱 {d['phone']}")
+    wa = _col(d, "whatsapp")
+    if wa:
+        link = _wa_link(wa)
+        contact.append(f"💬 WhatsApp: {wa}" + (f" ({link})" if link else ""))
+    tg = _col(d, "telegram_contact")
+    if tg:
+        contact.append(f"✈️ Telegram: {tg}" if tg.startswith("@")
+                       or tg[:1].isdigit() else f"✈️ Telegram: https://t.me/{tg}")
+    elif d["username"]:
+        contact.append(f"✈️ https://t.me/{d['username']}")
+    if _col(d, "gmail"):
+        contact.append(f"✉️ {_col(d, 'gmail')}")
+    if _col(d, "facebook"):
+        contact.append(f"📘 {_col(d, 'facebook')}")
+    if contact:
+        lines.append("যোগাযোগ: " + " / ".join(contact))
+    if _col(d, "availability"):
+        lines.append(f"🕐 কবে free: {_col(d, 'availability')}")
+    _, note = eligibility(_col(d, "last_donation"))
+    if note:
+        lines.append(note)
+    lines.append(f"Donor খুঁজতে / register করতে: {BOT_URL}")
+    lines.append("⚠️ রক্তের জন্য টাকা নয় — হাসপাতালে যাচাই করে নিন।")
+    return "\n".join(lines)
+
+
+def request_post_text(district, group, details, emergency, contact,
+                      source="telegram"):
+    return (f"{'🚨 জরুরি! ' if emergency else ''}রক্ত দরকার! "
+            f"({'website' if source == 'website' else 'Telegram'} থেকে)\n"
+            f"📍 {district} জেলা ({division_of(district)} বিভাগ)\n"
+            f"🩸 Blood group: {group}\n"
+            f"বিবরণ: {details}\n"
+            f"যোগাযোগ: {contact}\n"
+            f"⏰ {REQUEST_EXPIRY_HOURS} ঘণ্টার মধ্যে যোগাযোগ করুন।\n"
+            f"Donor register / খুঁজতে: {BOT_URL}\n"
+            "⚠️ টাকা লেনদেন করবেন না, হাসপাতালে যাচাই করে রক্ত দিন।")
+
+
+def _fb_webhook_sync(kind, text):
+    """POST the auto-post text to the optional Facebook webhook."""
+    url = FB_POST_WEBHOOK_URL
+    if not url:
+        return False
+    host = urllib.parse.urlparse(url).hostname or ""
+    if not (url.startswith("https://")
+            or host in ("localhost", "127.0.0.1")):
+        print("FB_POST_WEBHOOK_URL must be https; skipped", flush=True)
+        return False
+    body = json.dumps({"kind": kind, "text": text,
+                       "source": "blood-donor-bd"},
+                      ensure_ascii=False).encode()
+    req = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={"Content-Type": "application/json; charset=utf-8"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return 200 <= resp.status < 300
+
+
+async def auto_post(bot, kind, text):
+    """Post to Telegram channel + group, and FB webhook if configured.
+    Returns number of Telegram destinations reached. Never raises —
+    auto-post failure must not break registration/request flow."""
+    sent = 0
+    for chat in (AUTO_POST_CHANNEL, AUTO_POST_GROUP):
+        if not chat:
+            continue
+        try:
+            await bot.send_message(chat, text)
+            sent += 1
+        except Exception as e:  # bot not admin / chat missing etc.
+            print(f"auto_post {kind} -> {chat} failed: {e}", flush=True)
+    if FB_POST_WEBHOOK_URL:
+        try:
+            await asyncio.to_thread(_fb_webhook_sync, kind, text)
+        except Exception as e:
+            print(f"auto_post {kind} -> FB webhook failed: {e}", flush=True)
+    return sent
+
+
+async def announce_donor(bot, user_id):
+    """Post a newly-registered donor once (announced flag = no dupes
+    on profile updates / website re-registration)."""
+    row = get_user(user_id)
+    if not row or not row["is_donor"] or _col(row, "announced"):
+        return 0
+    sent = await auto_post(bot, "new_donor", donor_post_text(row))
+    if sent:  # only mark when it actually reached Telegram
+        with db() as c:
+            c.execute("UPDATE users SET announced=1 WHERE user_id=?",
+                      (user_id,))
+    return sent
+
 
 def join_links():
     raw = DEFAULT_JOIN_LINKS  # gate: Blood Donor group/channel only
@@ -604,14 +721,15 @@ async def ask_reg_field(message, context, index, prefix=""):
         # Hierarchy: division > district > upazila (typed, optional).
         _uid = getattr(message, "chat_id", None)
         _row = get_user(_uid) if _uid else None
-        if context.user_data.get("location_asked"):
-            _row = None
-        if _row is not None and not _col(_row, "upazila"):
+        _loc_row = None if context.user_data.get("location_asked") else _row
+        if _loc_row is not None and not _col(_loc_row, "upazila"):
             await ask_upazila(message, context, next_step="reg_done")
             return
-        if _row is not None and not _col(_row, "union_name"):
+        if _loc_row is not None and not _col(_loc_row, "union_name"):
             await ask_union(message, context, next_step="reg_done")
             return
+        if _uid:  # new donor -> channel + group (+ FB webhook) once
+            await announce_donor(context.bot, _uid)
         await message.reply_text(
             "✅ Donor registration সম্পূর্ণ! তোমার জেলায় রক্ত দরকার হলে "
             "খবর পাবে। Profile থেকে সব তথ্য দেখতে পারো।",
@@ -795,6 +913,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 sent += 1
             except Exception:
                 pass
+        await auto_post(context.bot, "blood_request", request_post_text(
+            district, group, text, emergency, contact))
         await update.message.reply_text(
             f"✅ Request পাঠানো হয়েছে {scope_label(scope, district)}-এর "
             f"{sent} জনকে।\n"
@@ -1673,7 +1793,7 @@ def api_create_donor(data):
                       (value, uid))
         donor = c.execute("SELECT * FROM users WHERE user_id=?",
                           (uid,)).fetchone()
-    return 201, {"ok": True, "donor": _public_donor(donor)}
+    return 201, {"ok": True, "donor": _public_donor(donor), "_uid": uid}
 
 
 def api_create_request(data):
@@ -1734,6 +1854,14 @@ def api_create_request(data):
 
 
 async def _notify_website_request(app, result, data):
+    _contact0 = (_clean(data.get("contact_name"), 100)
+                 or _clean(data.get("contact_phone"), 30) or "website")
+    if data.get("contact_phone"):
+        _contact0 += f" 📱 {data['contact_phone']}"
+    await auto_post(app.bot, "blood_request", request_post_text(
+        result["district"], result["blood_group"],
+        _clean(data.get("details"), 1000), bool(data.get("emergency")),
+        _contact0, source="website"))
     contact = (_clean(data.get("contact_name"), 100)
                or _clean(data.get("contact_phone"), 30) or "website")
     if data.get("contact_phone"):
@@ -1816,7 +1944,7 @@ def _make_api_handlers(app):
                 return
             self.send_json(200, api_list_donors(self.params()))
 
-        def post(self):
+        async def post(self):
             if self.limited("donor_post", 5, 3600):
                 return
             data = self.body_json()
@@ -1826,6 +1954,9 @@ def _make_api_handlers(app):
                 return self.send_json(400, {"ok": False,
                                             "error": "invalid JSON"})
             status, obj = api_create_donor(data)
+            uid = obj.pop("_uid", None)
+            if status == 201 and uid is not None:
+                await announce_donor(app.bot, uid)
             self.send_json(status, obj)
 
     class Requests(Base):
